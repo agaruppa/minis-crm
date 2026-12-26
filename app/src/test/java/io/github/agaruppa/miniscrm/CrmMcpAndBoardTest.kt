@@ -133,6 +133,97 @@ class CrmMcpAndBoardTest {
     }
 
     @Test
+    fun mcpAddAttachmentCopiesFileAndValidatesInput() = runBlocking(Dispatchers.IO) {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settings = CrmSettingsStore(ctx)
+        val repo = CrmRepository(ctx, CrmDatabaseHelper(ctx, "test_attach_${System.nanoTime()}.sqlite"))
+        val handler = CrmMcpHandler(ctx, settings, repo, CrmBackupManager(repo))
+
+        callTool(handler, "crm_upsert_object", JSONObject().put("name", "Harbour Depot").put("address", "12 Dock Rd"))
+
+        // source file on the "device"
+        val tmpRoot = java.io.File(System.getProperty("java.io.tmpdir")!!)
+        val src = java.io.File(tmpRoot, "roof-map-${System.nanoTime()}.jpg")
+        src.writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6, 7))
+
+        val resp = callTool(
+            handler,
+            "crm_add_attachment",
+            JSONObject()
+                .put("object_name", "Harbour Depot")
+                .put("source_path", src.absolutePath)
+                .put("notes", "Roof map"),
+        )
+        assertTrue(resp.getBoolean("saved"))
+        val att = resp.getJSONObject("attachment")
+        assertTrue(att.getLong("id") > 0L)
+        assertTrue(att.getLong("object_id") > 0L)
+        assertEquals("Harbour Depot", att.getString("object"))
+        assertEquals(src.name, att.getString("file_name"))
+        assertEquals(7L, att.getLong("size_bytes"))
+        assertEquals("image/jpeg", att.getString("mime_type"))
+        assertEquals("Roof map", att.getString("notes"))
+        assertTrue(att.getString("relative_path").startsWith("Objects/Harbour Depot/"))
+
+        // record is in the DB and the file is copied into the app attachments folder
+        val stored = repo.listAttachments(att.getLong("object_id"))
+        assertEquals(1, stored.size)
+        val copied = repo.resolveAttachmentFile(stored[0])
+        assertTrue(copied.isFile)
+        assertEquals(7L, copied.length())
+        assertEquals(7L, stored[0].sizeBytes)
+
+        // explicit file_name is honoured
+        val resp2 = callTool(
+            handler,
+            "crm_add_attachment",
+            JSONObject()
+                .put("object_id", att.getLong("object_id"))
+                .put("source_path", src.absolutePath)
+                .put("file_name", "map-2026.jpg"),
+        )
+        assertEquals("map-2026.jpg", resp2.getJSONObject("attachment").getString("file_name"))
+        assertEquals(2, repo.listAttachments(att.getLong("object_id")).size)
+
+        // errors must not change the DB
+        val missing = callToolError(
+            handler,
+            "crm_add_attachment",
+            JSONObject().put("object_name", "Harbour Depot").put("source_path", "/nonexistent/path/roof.jpg"),
+        )
+        assertTrue(missing.contains("not found", ignoreCase = true))
+
+        val relative = callToolError(
+            handler,
+            "crm_add_attachment",
+            JSONObject().put("object_name", "Harbour Depot").put("source_path", "relative/roof.jpg"),
+        )
+        assertTrue(relative.contains("absolute", ignoreCase = true))
+
+        val noObject = callToolError(
+            handler,
+            "crm_add_attachment",
+            JSONObject().put("object_name", "No Such Object").put("source_path", src.absolutePath),
+        )
+        assertTrue(noObject.contains("not found", ignoreCase = true))
+
+        assertEquals(2, repo.listAttachments(att.getLong("object_id")).size)
+        assertTrue(src.isFile)
+    }
+
+    private suspend fun callToolError(handler: CrmMcpHandler, name: String, args: JSONObject): String {
+        val req = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 77)
+            .put("method", "tools/call")
+            .put("params", JSONObject().put("name", name).put("arguments", args))
+        val resp = JSONObject(handler.handleJsonRpc(req.toString()))
+        val result = resp.getJSONObject("result")
+        assertTrue("Tool $name was expected to fail: $result", result.getBoolean("isError"))
+        return result.getJSONArray("content").getJSONObject(0).getString("text")
+    }
+
+    @Test
     fun googleSheetsBoardParserExtractsTruckAndJobs() {
         val url = "https://docs.google.com/spreadsheets/d/EXAMPLE_SHEET_ID_12345/edit?usp=drivesdk"
         assertEquals(

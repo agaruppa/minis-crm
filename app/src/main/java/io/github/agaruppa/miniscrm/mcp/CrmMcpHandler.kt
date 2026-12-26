@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.agaruppa.miniscrm.BuildConfig
 import io.github.agaruppa.miniscrm.board.DispatchBoardClient
 import io.github.agaruppa.miniscrm.data.CrmSettingsStore
+import io.github.agaruppa.miniscrm.db.CrmAttachment
 import io.github.agaruppa.miniscrm.db.CrmBackupManager
 import io.github.agaruppa.miniscrm.db.CrmClient
 import io.github.agaruppa.miniscrm.db.CrmContractor
@@ -271,6 +272,17 @@ class CrmMcpHandler(
                 JSONObject()
                     .put("backup_dir", prop("string", "Абсолютный путь к папке бэкапов (например /storage/emulated/0/Minis/crm-backups)"))
                     .put("updates_dir", prop("string", "Абсолютный путь к папке обновлений APK")),
+            )
+            addTool(
+                "crm_add_attachment",
+                "Добавить вложение к объекту (например карту крыши или PDF): файл с устройства копируется в папку вложений приложения и записывается в базу. Объект задаётся по object_id или точному object_name; source_path должен быть абсолютным путём к существующему читаемому файлу.",
+                JSONObject()
+                    .put("object_id", prop("integer", "ID объекта (можно числом или строкой с числом)"))
+                    .put("object_name", prop("string", "Точное имя объекта (если не передан object_id)"))
+                    .put("source_path", prop("string", "Абсолютный путь к файлу на устройстве (например /storage/emulated/0/MyCRM/roof-maps/xxx.jpg)"))
+                    .put("file_name", prop("string", "Имя файла в приложении (по умолчанию — имя исходного файла)"))
+                    .put("notes", prop("string", "Заметка к вложению")),
+                listOf("source_path"),
             )
             addTool(
                 "crm_board_update_settings",
@@ -691,6 +703,62 @@ class CrmMcpHandler(
                 .put("mcp_allow_write", cfg.mcpAllowWrite)
                 .put("last_backup_at", cfg.lastBackupAt)
                 .put("stats", stats.toJson())
+        }
+
+        "crm_add_attachment" -> {
+            requireWriteAllowed()
+            val sourcePath = args.optString("source_path", "").trim()
+            require(sourcePath.isNotEmpty()) { "source_path is required" }
+            require(sourcePath.startsWith("/")) {
+                "source_path must be an absolute path (starting with /): $sourcePath"
+            }
+            val source = File(sourcePath)
+            require(source.isFile) { "Source file not found: $sourcePath" }
+            require(source.canRead()) { "Source file is not readable: $sourcePath" }
+
+            val objectIdArg = args.optLongOrNull("object_id")
+            val objectNameArg = args.optString("object_name", "").trim()
+            val obj = when {
+                objectIdArg != null -> repo.getObject(objectIdArg)
+                    ?: error("Object not found: id $objectIdArg")
+                objectNameArg.isNotEmpty() -> repo.findObjectByName(objectNameArg)
+                    ?: error("Object not found: $objectNameArg")
+                else -> error("Specify object_id or exact object_name")
+            }
+
+            val requestedName = args.optString("file_name", "").trim().ifBlank { source.name }
+            val cleanName = requestedName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+                .ifBlank { "attachment_${System.currentTimeMillis()}" }
+            val safeObjDir = obj.name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "object_${obj.id}" }
+            val base = cleanName.substringBeforeLast('.', cleanName)
+            val ext = cleanName.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+            var target = File(repo.attachmentsRoot, "Objects/$safeObjDir/$cleanName")
+            var counter = 1
+            while (target.exists()) {
+                target = File(repo.attachmentsRoot, "Objects/$safeObjDir/${base}_$counter$ext")
+                counter++
+            }
+            val relPath = target.relativeTo(repo.attachmentsRoot).path.replace('\\', '/')
+            target.parentFile?.mkdirs()
+            source.inputStream().use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+            val storedName = target.name
+            val saved = runCatching {
+                repo.addAttachment(
+                    CrmAttachment(
+                        objectId = obj.id,
+                        objectName = obj.name,
+                        fileName = storedName,
+                        relativePath = relPath,
+                        mimeType = CrmBackupManager.guessMimeType(storedName),
+                        sizeBytes = target.length(),
+                        notes = args.optString("notes", "").trim(),
+                    ),
+                )
+            }.getOrElse { err ->
+                runCatching { target.delete() }
+                throw err
+            }
+            JSONObject().put("saved", true).put("attachment", saved.toJson())
         }
 
         "crm_board_update_settings" -> {
