@@ -8,6 +8,7 @@ import io.github.agaruppa.miniscrm.db.CrmDatabaseHelper
 import io.github.agaruppa.miniscrm.db.CrmRepository
 import io.github.agaruppa.miniscrm.mcp.CrmMcpHandler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -84,6 +85,51 @@ class CrmMcpAndBoardTest {
         assertFalse("Tool $name returned error: $result", result.getBoolean("isError"))
         val text = result.getJSONArray("content").getJSONObject(0).getString("text")
         return JSONObject(text)
+    }
+
+    @Test
+    fun mcpUpdateSettingsChangesDirsAndRejectsRelativePaths() = runBlocking(Dispatchers.IO) {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settings = CrmSettingsStore(ctx)
+        val repo = CrmRepository(ctx, CrmDatabaseHelper(ctx, "test_settings_${System.nanoTime()}.sqlite"))
+        val handler = CrmMcpHandler(ctx, settings, repo, CrmBackupManager(repo))
+
+        val tmpRoot = java.io.File(System.getProperty("java.io.tmpdir")!!)
+        val backupDir = java.io.File(tmpRoot, "crm_backup_${System.nanoTime()}").absolutePath
+        val updatesDir = java.io.File(tmpRoot, "crm_updates_${System.nanoTime()}").absolutePath
+
+        val resp = callTool(
+            handler,
+            "crm_update_settings",
+            JSONObject().put("backup_dir", backupDir).put("updates_dir", updatesDir),
+        )
+        assertTrue(resp.getBoolean("updated"))
+        assertEquals(backupDir, resp.getString("backup_dir"))
+        assertEquals(updatesDir, resp.getString("updates_dir"))
+        assertTrue(resp.has("mcp_port"))
+        assertTrue(java.io.File(backupDir).isDirectory)
+        assertTrue(java.io.File(updatesDir).isDirectory)
+
+        val cfg = settings.config.first()
+        assertEquals(backupDir, cfg.backupDir)
+        assertEquals(updatesDir, cfg.updatesDir)
+
+        // relative path must be rejected and must not change settings
+        val badReq = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 43)
+            .put("method", "tools/call")
+            .put(
+                "params",
+                JSONObject()
+                    .put("name", "crm_update_settings")
+                    .put("arguments", JSONObject().put("backup_dir", "relative/path")),
+            )
+        val badResp = JSONObject(handler.handleJsonRpc(badReq.toString()))
+        val badResult = badResp.getJSONObject("result")
+        assertTrue(badResult.getBoolean("isError"))
+        assertTrue(badResult.getJSONArray("content").getJSONObject(0).getString("text").contains("absolute"))
+        assertEquals(backupDir, settings.config.first().backupDir)
     }
 
     @Test

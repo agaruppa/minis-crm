@@ -266,6 +266,13 @@ class CrmMcpHandler(
                     .put("include_all_crews", prop("boolean", "Включить все бригады доски (по умолчанию false)")),
             )
             addTool(
+                "crm_update_settings",
+                "Изменить настройки Minis CRM: папку бэкапов и папку обновлений. Пути должны быть абсолютными (начинаться с /); отсутствующие каталоги создаются автоматически. Возвращает текущие настройки и статистику.",
+                JSONObject()
+                    .put("backup_dir", prop("string", "Абсолютный путь к папке бэкапов (например /storage/emulated/0/Minis/crm-backups)"))
+                    .put("updates_dir", prop("string", "Абсолютный путь к папке обновлений APK")),
+            )
+            addTool(
                 "crm_board_update_settings",
                 "Обновить ссылку на online dispatch board или номер трака.",
                 JSONObject()
@@ -648,6 +655,42 @@ class CrmMcpHandler(
                         put("all_assignments", JSONArray(snap.allAssignments.map { it.toJson() }))
                     }
                 }
+        }
+
+        "crm_update_settings" -> {
+            requireWriteAllowed()
+            val backupDirArg = args.optString("backup_dir", "").trim()
+            val updatesDirArg = args.optString("updates_dir", "").trim()
+            require(backupDirArg.isEmpty() || backupDirArg.startsWith("/")) {
+                "backup_dir must be an absolute path (starting with /): $backupDirArg"
+            }
+            require(updatesDirArg.isEmpty() || updatesDirArg.startsWith("/")) {
+                "updates_dir must be an absolute path (starting with /): $updatesDirArg"
+            }
+            if (backupDirArg.isNotEmpty()) {
+                val dir = File(backupDirArg)
+                require(dir.isDirectory || dir.mkdirs()) { "Cannot create backup_dir: $backupDirArg" }
+                settings.setBackupDir(backupDirArg)
+            }
+            if (updatesDirArg.isNotEmpty()) {
+                val dir = File(updatesDirArg)
+                require(dir.isDirectory || dir.mkdirs()) { "Cannot create updates_dir: $updatesDirArg" }
+                settings.setUpdatesDir(updatesDirArg)
+            }
+            val cfg = settings.config.first()
+            val stats = repo.getStats()
+            JSONObject()
+                .put("updated", backupDirArg.isNotEmpty() || updatesDirArg.isNotEmpty())
+                .put("app", "Minis CRM")
+                .put("package", context.packageName)
+                .put("version", BuildConfig.VERSION_NAME)
+                .put("backup_dir", cfg.backupDir)
+                .put("updates_dir", cfg.updatesDir)
+                .put("mcp_port", cfg.mcpPort)
+                .put("mcp_bind", cfg.bindHost)
+                .put("mcp_allow_write", cfg.mcpAllowWrite)
+                .put("last_backup_at", cfg.lastBackupAt)
+                .put("stats", stats.toJson())
         }
 
         "crm_board_update_settings" -> {
