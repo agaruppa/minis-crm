@@ -38,6 +38,8 @@ data class CrmConfig(
     val boardNotifyMinute: Int = 30,
     val biometricLockEnabled: Boolean = false,
     val driveSyncEnabled: Boolean = false,
+    val driveSyncMode: String = SYNC_MODE_FOLDER, // "folder" (Minis Sync / rclone) | "apps_script"
+    val driveSyncFolder: String = "",
     val driveSyncUrl: String = "",
     val driveSyncToken: String = "",
     val driveSyncDeviceId: String = "",
@@ -51,12 +53,18 @@ data class CrmConfig(
         get() = if (mcpBindMode == BIND_LOCALHOST) "127.0.0.1" else "0.0.0.0"
 
     val isDriveSyncConfigured: Boolean
-        get() = driveSyncUrl.isNotBlank() && driveSyncToken.isNotBlank()
+        get() = if (driveSyncMode == SYNC_MODE_FOLDER) {
+            driveSyncFolder.isNotBlank()
+        } else {
+            driveSyncUrl.isNotBlank() && driveSyncToken.isNotBlank()
+        }
 
     companion object {
         const val DEFAULT_MCP_PORT = 8797
         const val BIND_ALL = "all"
         const val BIND_LOCALHOST = "localhost"
+        const val SYNC_MODE_FOLDER = "folder"
+        const val SYNC_MODE_APPS_SCRIPT = "apps_script"
     }
 }
 
@@ -82,6 +90,8 @@ class CrmSettingsStore(private val context: Context) {
         val BOARD_NOTIFY_MINUTE = intPreferencesKey("board_notify_minute")
         val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
         val DRIVE_SYNC_ENABLED = booleanPreferencesKey("drive_sync_enabled")
+        val DRIVE_SYNC_MODE = stringPreferencesKey("drive_sync_mode")
+        val DRIVE_SYNC_FOLDER = stringPreferencesKey("drive_sync_folder")
         val DRIVE_SYNC_URL = stringPreferencesKey("drive_sync_url")
         val DRIVE_SYNC_TOKEN = stringPreferencesKey("drive_sync_token")
         val DRIVE_SYNC_DEVICE_ID = stringPreferencesKey("drive_sync_device_id")
@@ -98,6 +108,10 @@ class CrmSettingsStore(private val context: Context) {
 
     val defaultUpdatesDir: String by lazy {
         File(Environment.getExternalStorageDirectory(), "Minis/updates").absolutePath
+    }
+
+    val defaultSyncFolder: String by lazy {
+        File(Environment.getExternalStorageDirectory(), "Minis/crm-sync").absolutePath
     }
 
     val config: Flow<CrmConfig> = context.crmDataStore.data.map { p -> toConfig(p) }
@@ -128,6 +142,10 @@ class CrmSettingsStore(private val context: Context) {
         boardNotifyMinute = (p[Keys.BOARD_NOTIFY_MINUTE] ?: 30).coerceIn(0, 59),
         biometricLockEnabled = p[Keys.BIOMETRIC_LOCK_ENABLED] ?: false,
         driveSyncEnabled = p[Keys.DRIVE_SYNC_ENABLED] ?: false,
+        driveSyncMode = p[Keys.DRIVE_SYNC_MODE]?.takeIf {
+            it == CrmConfig.SYNC_MODE_FOLDER || it == CrmConfig.SYNC_MODE_APPS_SCRIPT
+        } ?: CrmConfig.SYNC_MODE_FOLDER,
+        driveSyncFolder = p[Keys.DRIVE_SYNC_FOLDER]?.takeIf { it.isNotBlank() } ?: defaultSyncFolder,
         driveSyncUrl = p[Keys.DRIVE_SYNC_URL] ?: "",
         driveSyncToken = p[Keys.DRIVE_SYNC_TOKEN] ?: "",
         driveSyncDeviceId = p[Keys.DRIVE_SYNC_DEVICE_ID] ?: "",
@@ -244,6 +262,15 @@ class CrmSettingsStore(private val context: Context) {
 
     suspend fun setDriveSyncEnabled(enabled: Boolean) {
         context.crmDataStore.edit { it[Keys.DRIVE_SYNC_ENABLED] = enabled }
+    }
+
+    suspend fun setDriveSyncMode(mode: String) {
+        val valid = if (mode == CrmConfig.SYNC_MODE_APPS_SCRIPT) CrmConfig.SYNC_MODE_APPS_SCRIPT else CrmConfig.SYNC_MODE_FOLDER
+        context.crmDataStore.edit { it[Keys.DRIVE_SYNC_MODE] = valid }
+    }
+
+    suspend fun setDriveSyncFolder(path: String) {
+        context.crmDataStore.edit { it[Keys.DRIVE_SYNC_FOLDER] = path.trim() }
     }
 
     suspend fun setDriveSyncUrl(url: String) {

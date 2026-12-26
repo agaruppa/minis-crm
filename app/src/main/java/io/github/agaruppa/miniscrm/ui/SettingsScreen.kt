@@ -135,6 +135,9 @@ fun SettingsScreen(
     onRequestStorageAccess: () -> Unit,
     onBiometricLockChange: (Boolean) -> Unit,
     onDriveSyncEnabledChange: (Boolean) -> Unit,
+    onDriveSyncModeChange: (String) -> Unit,
+    onDriveSyncFolderChange: (String) -> Unit,
+    onPickDriveSyncFolder: () -> Unit,
     onDriveSyncUrlChange: (String) -> Unit,
     onDriveSyncTokenChange: (String) -> Unit,
     onGenerateDriveSyncToken: () -> String,
@@ -182,6 +185,8 @@ fun SettingsScreen(
     var showImportPathSheet by remember { mutableStateOf(false) }
     var showUpdatesDirSheet by remember { mutableStateOf(false) }
     var showDriveUrlSheet by remember { mutableStateOf(false) }
+    var showDriveModeSheet by remember { mutableStateOf(false) }
+    var showDriveFolderSheet by remember { mutableStateOf(false) }
     var showDriveTokenSheet by remember { mutableStateOf(false) }
     var showDriveDeviceNameSheet by remember { mutableStateOf(false) }
     var showDriveScriptSheet by remember { mutableStateOf(false) }
@@ -310,21 +315,38 @@ fun SettingsScreen(
                             )
 
                             Spacer(Modifier.height(12.dp))
-                            SectionHeader("Подключение к расшаренной папке")
+                            SectionHeader("Способ синхронизации")
                             SettingsAction(
-                                title = "URL скрипта Google Drive",
-                                subtitle = config.driveSyncUrl.ifBlank { "Не задан (нажмите, чтобы вставить Web App URL)" },
-                                onClick = { showDriveUrlSheet = true },
-                            )
-                            SettingsAction(
-                                title = "Токен доступа (общий)",
-                                subtitle = if (config.driveSyncToken.isBlank()) {
-                                    "Не задан"
+                                title = "Режим",
+                                subtitle = if (config.driveSyncMode == CrmConfig.SYNC_MODE_FOLDER) {
+                                    "Через папку (Minis Sync / rclone)"
                                 } else {
-                                    "••••${config.driveSyncToken.takeLast(6)} (нажмите для настройки)"
+                                    "Google Apps Script (мост)"
                                 },
-                                onClick = { showDriveTokenSheet = true },
+                                onClick = { showDriveModeSheet = true },
                             )
+                            if (config.driveSyncMode == CrmConfig.SYNC_MODE_FOLDER) {
+                                SettingsAction(
+                                    title = "Папка синхронизации",
+                                    subtitle = config.driveSyncFolder.ifBlank { "Не задана" },
+                                    onClick = { showDriveFolderSheet = true },
+                                )
+                            } else {
+                                SettingsAction(
+                                    title = "URL скрипта Google Drive",
+                                    subtitle = config.driveSyncUrl.ifBlank { "Не задан (нажмите, чтобы вставить Web App URL)" },
+                                    onClick = { showDriveUrlSheet = true },
+                                )
+                                SettingsAction(
+                                    title = "Токен доступа (общий)",
+                                    subtitle = if (config.driveSyncToken.isBlank()) {
+                                        "Не задан"
+                                    } else {
+                                        "••••${config.driveSyncToken.takeLast(6)} (нажмите для настройки)"
+                                    },
+                                    onClick = { showDriveTokenSheet = true },
+                                )
+                            }
                             SettingsAction(
                                 title = "Имя устройства",
                                 subtitle = config.driveSyncDeviceName.ifBlank { "Android" },
@@ -332,24 +354,26 @@ fun SettingsScreen(
                             )
                             SettingsToggle(
                                 title = "Синхронизировать фото крыш и PDF",
-                                subtitle = "Двусторонняя передача вложений в папку files/ на Drive",
+                                subtitle = "Двусторонняя передача вложений в папку files/",
                                 checked = config.driveSyncAttachments,
                                 onCheckedChange = onDriveSyncAttachmentsChange,
                             )
                             SettingsAction(
                                 title = "Проверить подключение",
-                                subtitle = "Проверить доступ к расшаренной папке Google Drive",
+                                subtitle = "Проверить доступ к папке синхронизации",
                                 enabled = !ui.busy && config.isDriveSyncConfigured,
                                 onClick = onTestDriveSyncConnection,
                             )
 
-                            Spacer(Modifier.height(12.dp))
-                            SectionHeader("Настройка моста Google Apps Script")
-                            SettingsAction(
-                                title = "Скрипт Code.gs и инструкция",
-                                subtitle = "Одноразовая настройка общей папки Drive за 2 минуты",
-                                onClick = { showDriveScriptSheet = true },
-                            )
+                            if (config.driveSyncMode == CrmConfig.SYNC_MODE_APPS_SCRIPT) {
+                                Spacer(Modifier.height(12.dp))
+                                SectionHeader("Настройка моста Google Apps Script")
+                                SettingsAction(
+                                    title = "Скрипт Code.gs и инструкция",
+                                    subtitle = "Одноразовая настройка общей папки Drive за 2 минуты",
+                                    onClick = { showDriveScriptSheet = true },
+                                )
+                            }
                         }
 
                         CrmSettingsCategory.SECURITY -> {
@@ -927,6 +951,74 @@ fun SettingsScreen(
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Сохранить") }
+        }
+    }
+
+    if (showDriveModeSheet) {
+        MinisBottomSheet(
+            title = "Способ синхронизации",
+            onDismiss = { showDriveModeSheet = false },
+        ) {
+            PickerOptionRow(
+                title = "Через папку (Minis Sync / rclone)",
+                subtitle = "CRM сливает файлы в локальной папке, а Minis Sync синхронизирует её с Google Drive",
+                selected = config.driveSyncMode == CrmConfig.SYNC_MODE_FOLDER,
+                onClick = {
+                    onDriveSyncModeChange(CrmConfig.SYNC_MODE_FOLDER)
+                    showDriveModeSheet = false
+                },
+            )
+            PickerOptionRow(
+                title = "Google Apps Script (мост)",
+                subtitle = "Прямой обмен по HTTPS через свой скрипт Code.gs",
+                selected = config.driveSyncMode == CrmConfig.SYNC_MODE_APPS_SCRIPT,
+                onClick = {
+                    onDriveSyncModeChange(CrmConfig.SYNC_MODE_APPS_SCRIPT)
+                    showDriveModeSheet = false
+                },
+            )
+        }
+    }
+
+    if (showDriveFolderSheet) {
+        var folderInput by remember(config.driveSyncFolder) { mutableStateOf(config.driveSyncFolder) }
+        MinisBottomSheet(
+            title = "Папка синхронизации CRM",
+            onDismiss = { showDriveFolderSheet = false },
+        ) {
+            Text(
+                text = "Укажите ту же папку, которая настроена в Minis Sync (по умолчанию Minis/crm-sync).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = folderInput,
+                onValueChange = { folderInput = it },
+                label = { Text("Путь к папке") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        showDriveFolderSheet = false
+                        onPickDriveSyncFolder()
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Выбрать") }
+                Button(
+                    onClick = {
+                        onDriveSyncFolderChange(folderInput)
+                        showDriveFolderSheet = false
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Сохранить") }
+            }
         }
     }
 

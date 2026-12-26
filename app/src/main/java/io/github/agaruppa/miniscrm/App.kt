@@ -4,12 +4,14 @@ import android.app.Application
 import io.github.agaruppa.miniscrm.board.BoardNotificationScheduler
 import io.github.agaruppa.miniscrm.board.DispatchBoardClient
 import io.github.agaruppa.miniscrm.data.AttachmentExporter
+import io.github.agaruppa.miniscrm.data.CrmConfig
 import io.github.agaruppa.miniscrm.data.CrmSettingsStore
 import io.github.agaruppa.miniscrm.db.CrmBackupManager
 import io.github.agaruppa.miniscrm.db.CrmRepository
 import io.github.agaruppa.miniscrm.mcp.CrmMcpService
 import io.github.agaruppa.miniscrm.sync.DriveSyncEngine
 import io.github.agaruppa.miniscrm.sync.DriveSyncResult
+import io.github.agaruppa.miniscrm.sync.LocalFolderSyncTransport
 import io.github.agaruppa.miniscrm.theme.ThemeRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +42,8 @@ class App : Application() {
         private set
     lateinit var driveSyncEngine: DriveSyncEngine
         private set
+    lateinit var folderSyncEngine: DriveSyncEngine
+        private set
 
     private val _syncInProgress = MutableStateFlow(false)
     val syncInProgress: StateFlow<Boolean> = _syncInProgress.asStateFlow()
@@ -54,6 +58,7 @@ class App : Application() {
         backupManager = CrmBackupManager(this.repository)
         boardClient = DispatchBoardClient(this, repository)
         driveSyncEngine = DriveSyncEngine(repository)
+        folderSyncEngine = DriveSyncEngine(repository, LocalFolderSyncTransport())
 
         // Защита внутренней папки вложений от медиа-сканирования Android
         AttachmentExporter.ensureNoMedia(repository.attachmentsRoot)
@@ -102,13 +107,23 @@ class App : Application() {
         val deviceId = cfg.driveSyncDeviceId.ifBlank { settings.ensureDriveDeviceId() }
         _syncInProgress.value = true
         return try {
-            val res = driveSyncEngine.syncNow(
-                scriptUrl = cfg.driveSyncUrl,
-                token = cfg.driveSyncToken,
-                deviceId = deviceId,
-                deviceName = cfg.driveSyncDeviceName,
-                syncAttachments = cfg.driveSyncAttachments,
-            )
+            val res = if (cfg.driveSyncMode == CrmConfig.SYNC_MODE_FOLDER) {
+                folderSyncEngine.syncNow(
+                    scriptUrl = cfg.driveSyncFolder,
+                    token = "local",
+                    deviceId = deviceId,
+                    deviceName = cfg.driveSyncDeviceName,
+                    syncAttachments = cfg.driveSyncAttachments,
+                )
+            } else {
+                driveSyncEngine.syncNow(
+                    scriptUrl = cfg.driveSyncUrl,
+                    token = cfg.driveSyncToken,
+                    deviceId = deviceId,
+                    deviceName = cfg.driveSyncDeviceName,
+                    syncAttachments = cfg.driveSyncAttachments,
+                )
+            }
             res.onSuccess { r ->
                 settings.recordDriveSyncSuccess(r.timestamp, r.toSummaryText())
             }.onFailure { e ->

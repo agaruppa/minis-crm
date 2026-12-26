@@ -642,6 +642,14 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settings.setDriveSyncUrl(url) }
     }
 
+    fun setDriveSyncMode(mode: String) {
+        viewModelScope.launch { settings.setDriveSyncMode(mode) }
+    }
+
+    fun setDriveSyncFolder(path: String) {
+        viewModelScope.launch { settings.setDriveSyncFolder(path) }
+    }
+
     fun setDriveSyncToken(token: String) {
         viewModelScope.launch { settings.setDriveSyncToken(token) }
     }
@@ -660,12 +668,17 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val cfg = settings.config.first()
             _ui.update { it.copy(busy = true) }
-            app.driveSyncEngine.testConnection(cfg.driveSyncUrl, cfg.driveSyncToken)
+            val result = if (cfg.driveSyncMode == CrmConfig.SYNC_MODE_FOLDER) {
+                app.folderSyncEngine.testConnection(cfg.driveSyncFolder, "local")
+            } else {
+                app.driveSyncEngine.testConnection(cfg.driveSyncUrl, cfg.driveSyncToken)
+            }
+            result
                 .onSuccess { folderName ->
                     _ui.update {
                         it.copy(
                             busy = false,
-                            statusBanner = "Подключено к папке Drive: $folderName",
+                            statusBanner = "Подключено к папке синхронизации: $folderName",
                         )
                     }
                 }
@@ -673,7 +686,7 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
                     _ui.update {
                         it.copy(
                             busy = false,
-                            statusBanner = "Ошибка подключения Drive: ${e.message}",
+                            statusBanner = "Ошибка подключения: ${e.message}",
                         )
                     }
                 }

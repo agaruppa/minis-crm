@@ -219,6 +219,9 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onDriveSyncEnabledChange = vm::setDriveSyncEnabled,
+                        onDriveSyncModeChange = vm::setDriveSyncMode,
+                        onDriveSyncFolderChange = vm::setDriveSyncFolder,
+                        onPickDriveSyncFolder = { pickFolder(vm::setDriveSyncFolder) },
                         onDriveSyncUrlChange = vm::setDriveSyncUrl,
                         onDriveSyncTokenChange = vm::setDriveSyncToken,
                         onGenerateDriveSyncToken = vm::generateDriveSyncToken,
