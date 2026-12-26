@@ -14,6 +14,7 @@ import io.github.agaruppa.miniscrm.db.CrmReport
 import io.github.agaruppa.miniscrm.db.CrmRepository
 import io.github.agaruppa.miniscrm.db.CrmTenant
 import io.github.agaruppa.miniscrm.db.CrmWorkPlan
+import io.github.agaruppa.miniscrm.sync.DriveSyncResult
 import io.github.agaruppa.miniscrm.widget.CrmSearchWidgetProvider
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
@@ -30,6 +31,7 @@ class CrmMcpHandler(
     private val repo: CrmRepository,
     private val backupManager: CrmBackupManager,
     private val boardClient: DispatchBoardClient? = null,
+    private val driveSyncRunner: (suspend () -> Result<DriveSyncResult>)? = null,
 ) {
     companion object {
         const val PROTOCOL_VERSION = "2024-11-05"
@@ -290,6 +292,12 @@ class CrmMcpHandler(
                 JSONObject()
                     .put("url", prop("string", "Новая ссылка Google Sheets на online board"))
                     .put("truck", prop("string", "Номер трака")),
+            )
+            addTool(
+                "crm_sync_drive",
+                "Запустить сквозную синхронизацию базы и вложений с общей папкой Google Drive или получить статус последней синхронизации.",
+                JSONObject()
+                    .put("run", prop("boolean", "Выполнить синхронизацию сейчас (по умолчанию true; false — только статус)")),
             )
             return arr
         }
@@ -770,6 +778,24 @@ class CrmMcpHandler(
                 .put("updated", true)
                 .put("board_url", cfg.boardUrl)
                 .put("board_truck", cfg.boardTruck)
+        }
+
+        "crm_sync_drive" -> {
+            val runNow = args.optBoolean("run", true)
+            val cfg = settings.config.first()
+            if (!runNow) {
+                JSONObject()
+                    .put("enabled", cfg.driveSyncEnabled)
+                    .put("configured", cfg.isDriveSyncConfigured)
+                    .put("device_name", cfg.driveSyncDeviceName)
+                    .put("last_sync_at", cfg.driveLastSyncAt)
+                    .put("last_sync_summary", cfg.driveLastSyncSummary)
+                    .put("last_sync_error", cfg.driveLastSyncError)
+            } else {
+                val runner = driveSyncRunner ?: error("Drive sync runner is not attached")
+                val res = runner().getOrThrow()
+                res.toJson()
+            }
         }
 
         else -> error("Unknown tool: $name")

@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.agaruppa.miniscrm.App
 import io.github.agaruppa.miniscrm.board.BoardNotificationScheduler
 import io.github.agaruppa.miniscrm.board.DispatchBoardSnapshot
+import io.github.agaruppa.miniscrm.data.AttachmentExporter
 import io.github.agaruppa.miniscrm.data.CrmConfig
 import io.github.agaruppa.miniscrm.db.ClientDetail
 import io.github.agaruppa.miniscrm.db.CrmAttachment
@@ -90,6 +91,7 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val launcherPalette: StateFlow<MinisPalette?> = app.themeRepository.launcherPalette
+    val syncInProgress: StateFlow<Boolean> = app.syncInProgress
     val mcpRunningPort: StateFlow<Int?> = CrmMcpService.runningPort
     val mcpRunningBindHost: StateFlow<String?> = CrmMcpService.runningBindHost
     val mcpLastError: StateFlow<String?> = CrmMcpService.lastError
@@ -380,6 +382,27 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun downloadAttachment(att: CrmAttachment) {
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val src = repo.resolveAttachmentFile(att)
+                    AttachmentExporter.exportCopyToDevice(
+                        context = app,
+                        sourceFile = src,
+                        fileName = att.fileName,
+                        mimeType = att.mimeType,
+                        isImage = att.isImage,
+                    )
+                }
+            }.onSuccess { savedPath ->
+                _ui.update { it.copy(statusBanner = "Копия сохранена: $savedPath (оригинал остался в CRM)") }
+            }.onFailure { e ->
+                _ui.update { it.copy(statusBanner = "Ошибка скачивания: ${e.message}") }
+            }
+        }
+    }
+
     private fun resolveFileName(uri: Uri): String? = runCatching {
         app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) else null
@@ -594,6 +617,89 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
                     statusBanner = if (!silent && cand == null) "Обновлений в папке не найдено" else it.statusBanner,
                 )
             }
+        }
+    }
+
+    // ---------- SECURITY & DRIVE SYNC ----------
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        viewModelScope.launch { settings.setBiometricLockEnabled(enabled) }
+    }
+
+    fun setDriveSyncEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settings.setDriveSyncEnabled(enabled)
+            if (enabled) {
+                val cfg = settings.config.first()
+                if (cfg.isDriveSyncConfigured) {
+                    syncDriveNow(silent = true)
+                }
+            }
+        }
+    }
+
+    fun setDriveSyncUrl(url: String) {
+        viewModelScope.launch { settings.setDriveSyncUrl(url) }
+    }
+
+    fun setDriveSyncToken(token: String) {
+        viewModelScope.launch { settings.setDriveSyncToken(token) }
+    }
+
+    fun generateDriveSyncToken(): String = settings.generateSyncToken()
+
+    fun setDriveSyncDeviceName(name: String) {
+        viewModelScope.launch { settings.setDriveSyncDeviceName(name) }
+    }
+
+    fun setDriveSyncAttachments(enabled: Boolean) {
+        viewModelScope.launch { settings.setDriveSyncAttachments(enabled) }
+    }
+
+    fun testDriveSyncConnection() {
+        viewModelScope.launch {
+            val cfg = settings.config.first()
+            _ui.update { it.copy(busy = true) }
+            app.driveSyncEngine.testConnection(cfg.driveSyncUrl, cfg.driveSyncToken)
+                .onSuccess { folderName ->
+                    _ui.update {
+                        it.copy(
+                            busy = false,
+                            statusBanner = "Подключено к папке Drive: $folderName",
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    _ui.update {
+                        it.copy(
+                            busy = false,
+                            statusBanner = "Ошибка подключения Drive: ${e.message}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun syncDriveNow(silent: Boolean = false) {
+        viewModelScope.launch {
+            val cfg = settings.config.first()
+            if (!cfg.isDriveSyncConfigured) {
+                if (!silent) {
+                    _ui.update { it.copy(statusBanner = "Сначала укажите URL скрипта и токен в настройках Drive") }
+                }
+                return@launch
+            }
+            app.runDriveSync()
+                .onSuccess { res ->
+                    if (!silent || res.recordsUpserted > 0 || res.recordsDeleted > 0 || res.filesDownloaded > 0) {
+                        _ui.update { it.copy(statusBanner = "Drive синхронизирован: ${res.toSummaryText()}") }
+                    }
+                }
+                .onFailure { e ->
+                    if (!silent) {
+                        _ui.update { it.copy(statusBanner = "Ошибка синхронизации Drive: ${e.message}") }
+                    }
+                }
         }
     }
 }

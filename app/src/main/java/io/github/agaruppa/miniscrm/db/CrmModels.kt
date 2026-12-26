@@ -5,6 +5,7 @@ import org.json.JSONObject
 
 data class CrmClient(
     val id: Long = 0,
+    val syncUid: String = "",
     val name: String,
     val phone: String = "",
     val address: String = "",
@@ -14,6 +15,7 @@ data class CrmClient(
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
+        .put("sync_uid", syncUid)
         .put("name", name)
         .put("phone", phone)
         .put("address", address)
@@ -24,6 +26,7 @@ data class CrmClient(
 
 data class CrmObject(
     val id: Long = 0,
+    val syncUid: String = "",
     val name: String,
     val clientId: Long? = null,
     val ownerName: String = "",
@@ -53,6 +56,7 @@ data class CrmObject(
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
+        .put("sync_uid", syncUid)
         .put("name", name)
         .put("client_id", clientId ?: JSONObject.NULL)
         .put("owner", ownerName)
@@ -76,6 +80,7 @@ data class CrmObject(
 
 data class CrmReport(
     val id: Long = 0,
+    val syncUid: String = "",
     val title: String = "",
     val objectId: Long? = null,
     val objectName: String = "",
@@ -102,6 +107,7 @@ data class CrmReport(
 
     fun toJson(includeBody: Boolean = true): JSONObject = JSONObject()
         .put("id", id)
+        .put("sync_uid", syncUid)
         .put("title", title)
         .put("object_id", objectId ?: JSONObject.NULL)
         .put("object", objectName)
@@ -121,6 +127,7 @@ data class CrmReport(
 
 data class CrmTenant(
     val id: Long = 0,
+    val syncUid: String = "",
     val name: String = "",
     val objectId: Long? = null,
     val buildingName: String = "",
@@ -139,6 +146,7 @@ data class CrmTenant(
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
+        .put("sync_uid", syncUid)
         .put("name", name)
         .put("object_id", objectId ?: JSONObject.NULL)
         .put("building", buildingName)
@@ -155,6 +163,7 @@ data class CrmTenant(
 
 data class CrmContractor(
     val id: Long = 0,
+    val syncUid: String = "",
     val company: String,
     val role: String = "",
     val objectId: Long? = null,
@@ -166,6 +175,7 @@ data class CrmContractor(
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
+        .put("sync_uid", syncUid)
         .put("company", company)
         .put("role", role)
         .put("object_id", objectId ?: JSONObject.NULL)
@@ -178,6 +188,7 @@ data class CrmContractor(
 
 data class CrmWorkPlan(
     val id: Long = 0,
+    val syncUid: String = "",
     val title: String = "",
     val objectId: Long? = null,
     val objectName: String = "",
@@ -195,6 +206,7 @@ data class CrmWorkPlan(
 
     fun toJson(includeBody: Boolean = true): JSONObject = JSONObject()
         .put("id", id)
+        .put("sync_uid", syncUid)
         .put("title", title)
         .put("object_id", objectId ?: JSONObject.NULL)
         .put("object", objectName)
@@ -207,6 +219,7 @@ data class CrmWorkPlan(
 
 data class CrmAttachment(
     val id: Long = 0,
+    val syncUid: String = "",
     val objectId: Long? = null,
     val objectName: String = "",
     val reportId: Long? = null,
@@ -229,6 +242,7 @@ data class CrmAttachment(
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
+        .put("sync_uid", syncUid)
         .put("object_id", objectId ?: JSONObject.NULL)
         .put("object", objectName)
         .put("report_id", reportId ?: JSONObject.NULL)
@@ -238,6 +252,17 @@ data class CrmAttachment(
         .put("size_bytes", sizeBytes)
         .put("notes", notes)
         .put("created_at", createdAt)
+}
+
+data class SyncTombstone(
+    val entityType: String,
+    val syncUid: String,
+    val deletedAt: String,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("entity_type", entityType)
+        .put("sync_uid", syncUid)
+        .put("deleted_at", deletedAt)
 }
 
 enum class CrmEntityType(val wire: String, val labelRu: String) {

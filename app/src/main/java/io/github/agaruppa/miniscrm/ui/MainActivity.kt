@@ -7,7 +7,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.widget.Toast
@@ -17,15 +19,41 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import io.github.agaruppa.miniscrm.App
 import io.github.agaruppa.miniscrm.board.BoardNotificationScheduler
 import io.github.agaruppa.miniscrm.db.CrmClient
 import io.github.agaruppa.miniscrm.db.CrmContractor
@@ -33,10 +61,13 @@ import io.github.agaruppa.miniscrm.db.CrmObject
 import io.github.agaruppa.miniscrm.db.CrmReport
 import io.github.agaruppa.miniscrm.db.CrmTenant
 import io.github.agaruppa.miniscrm.db.CrmWorkPlan
+import io.github.agaruppa.miniscrm.security.BiometricAuthHelper
 import io.github.agaruppa.miniscrm.theme.ThemeRules
 import io.github.agaruppa.miniscrm.ui.theme.MinisCrmTheme
 import io.github.agaruppa.miniscrm.update.FolderApkUpdater
 import io.github.agaruppa.miniscrm.widget.CrmSearchWidgetProvider
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -46,6 +77,11 @@ class MainActivity : ComponentActivity() {
     private var pendingFolderTarget: ((String) -> Unit)? = null
     private var pendingImportReplace: Boolean = true
     private var pendingAttachmentTarget: Pair<Long, String>? = null
+    private val biometricLocked = mutableStateOf(false)
+    private val biometricInitDone = mutableStateOf(false)
+    private val biometricError = mutableStateOf<String?>(null)
+    private var activeBiometricSignal: CancellationSignal? = null
+    private var lastBackgroundedMs: Long = 0L
 
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         val path = uri?.let { treeUriToFilePath(it) } ?: return@registerForActivityResult
@@ -72,10 +108,20 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         handleIntentAction(intent)
 
+        lifecycleScope.launch {
+            val app = application as App
+            val initialCfg = app.settings.config.first()
+            if (initialCfg.biometricLockEnabled && BiometricAuthHelper.canAuthenticate(this@MainActivity)) {
+                biometricLocked.value = true
+            }
+            biometricInitDone.value = true
+        }
+
         setContent {
             val cfg by vm.config.collectAsStateWithLifecycle()
             val ui by vm.ui.collectAsStateWithLifecycle()
             val launcherPalette by vm.launcherPalette.collectAsStateWithLifecycle()
+            val syncInProgress by vm.syncInProgress.collectAsStateWithLifecycle()
             val mcpRunningPort by vm.mcpRunningPort.collectAsStateWithLifecycle()
             val mcpRunningBindHost by vm.mcpRunningBindHost.collectAsStateWithLifecycle()
             val mcpLastError by vm.mcpLastError.collectAsStateWithLifecycle()
@@ -88,9 +134,14 @@ class MainActivity : ComponentActivity() {
             var showSettings by remember { mutableStateOf(false) }
             var activeEditor by remember { mutableStateOf<ActiveEditor?>(null) }
             var hasStorageAccess by remember { mutableStateOf(checkAllFilesAccess()) }
+            val canUseBiometrics = remember { BiometricAuthHelper.canAuthenticate(this@MainActivity) }
 
             LaunchedEffect(Unit) {
                 vm.checkFolderUpdate(cfg.updatesDir, silent = true)
+                val currentCfg = (application as App).settings.config.first()
+                if (currentCfg.driveSyncEnabled && currentCfg.isDriveSyncConfigured) {
+                    vm.syncDriveNow(silent = true)
+                }
             }
 
             BackHandler(
@@ -111,6 +162,25 @@ class MainActivity : ComponentActivity() {
                 palette = resolvedPalette,
                 textScalePercent = (cfg.fontScale * 100).toInt().coerceIn(85, 135),
             ) {
+                if (!biometricInitDone.value) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.background,
+                    ) {}
+                    return@MinisCrmTheme
+                }
+
+                if (biometricLocked.value) {
+                    LaunchedEffect(biometricLocked.value) {
+                        promptBiometricUnlock()
+                    }
+                    BiometricLockScreen(
+                        errorMessage = biometricError.value,
+                        onUnlockClick = { promptBiometricUnlock() },
+                    )
+                    return@MinisCrmTheme
+                }
+
                 activeEditor?.let { editor ->
                     EntityEditorDialog(
                         editor = editor,
@@ -132,9 +202,30 @@ class MainActivity : ComponentActivity() {
                         mcpRunningBindHost = mcpRunningBindHost,
                         mcpLastError = mcpLastError,
                         mcpSuggestedPort = mcpSuggestedPort,
+                        syncInProgress = syncInProgress,
+                        canUseBiometrics = canUseBiometrics,
                         hasStorageAccess = hasStorageAccess,
                         onBack = { showSettings = false },
                         onRequestStorageAccess = { requestAllFilesAccess() },
+                        onBiometricLockChange = { enabled ->
+                            if (enabled && !BiometricAuthHelper.canAuthenticate(this@MainActivity)) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Настройте отпечаток пальца или PIN в настройках Android",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            } else {
+                                vm.setBiometricLockEnabled(enabled)
+                            }
+                        },
+                        onDriveSyncEnabledChange = vm::setDriveSyncEnabled,
+                        onDriveSyncUrlChange = vm::setDriveSyncUrl,
+                        onDriveSyncTokenChange = vm::setDriveSyncToken,
+                        onGenerateDriveSyncToken = vm::generateDriveSyncToken,
+                        onDriveSyncDeviceNameChange = vm::setDriveSyncDeviceName,
+                        onDriveSyncAttachmentsChange = vm::setDriveSyncAttachments,
+                        onTestDriveSyncConnection = vm::testDriveSyncConnection,
+                        onSyncDriveNow = { vm.syncDriveNow(silent = false) },
                         onMcpEnabledChange = vm::setMcpEnabled,
                         onMcpPortChange = vm::setMcpPort,
                         onPickFreeMcpPort = vm::pickFreeMcpPort,
@@ -201,6 +292,7 @@ class MainActivity : ComponentActivity() {
                             attachmentPicker.launch(arrayOf("image/*", "application/pdf", "*/*"))
                         },
                         onDeleteAttachment = vm::deleteAttachment,
+                        onDownloadAttachment = vm::downloadAttachment,
                         onOpenExternalFile = ::openExternalFile,
                         onCallPhone = ::dialPhone,
                         onOpenMaps = ::openMaps,
@@ -225,6 +317,7 @@ class MainActivity : ComponentActivity() {
                         config = cfg,
                         ui = ui,
                         mcpRunningPort = mcpRunningPort,
+                        syncInProgress = syncInProgress,
                         focusTrigger = focusSearchTrigger.intValue,
                         onQueryChange = vm::onQueryChange,
                         onSubmitSearch = vm::submitSearch,
@@ -237,6 +330,7 @@ class MainActivity : ComponentActivity() {
                             hasStorageAccess = checkAllFilesAccess()
                             showSettings = true
                         },
+                        onSyncDriveNow = { vm.syncDriveNow(silent = false) },
                         onRefreshBoard = { vm.refreshBoard(showNotification = false) },
                         onNewObject = { preName, preAddr ->
                             activeEditor = ActiveEditor.Object(CrmObject(name = preName, address = preAddr))
@@ -255,6 +349,38 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val elapsed = if (lastBackgroundedMs > 0L) SystemClock.elapsedRealtime() - lastBackgroundedMs else 0L
+        if (lastBackgroundedMs > 0L && elapsed > BIOMETRIC_RELOCK_GRACE_MS) {
+            if (vm.config.value.biometricLockEnabled && BiometricAuthHelper.canAuthenticate(this)) {
+                biometricLocked.value = true
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        lastBackgroundedMs = SystemClock.elapsedRealtime()
+        activeBiometricSignal?.cancel()
+        activeBiometricSignal = null
+    }
+
+    private fun promptBiometricUnlock() {
+        activeBiometricSignal?.cancel()
+        biometricError.value = null
+        activeBiometricSignal = BiometricAuthHelper.authenticate(
+            context = this,
+            onSuccess = {
+                biometricError.value = null
+                biometricLocked.value = false
+            },
+            onError = { msg ->
+                biometricError.value = msg
+            },
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -345,5 +471,69 @@ class MainActivity : ComponentActivity() {
             return
         }
         FolderApkUpdater.launchInstall(this, apkFile)
+    }
+
+    companion object {
+        private const val BIOMETRIC_RELOCK_GRACE_MS = 15_000L
+    }
+}
+
+@Composable
+private fun BiometricLockScreen(
+    errorMessage: String?,
+    onUnlockClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(32.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Fingerprint,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(40.dp),
+                )
+            }
+            Spacer(Modifier.height(20.dp))
+            Text(
+                text = "Minis CRM",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Подтвердите личность отпечатком пальца для доступа к базе",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            if (!errorMessage.isNullOrBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            Spacer(Modifier.height(24.dp))
+            Button(onClick = onUnlockClick) {
+                Text("Разблокировать")
+            }
+        }
     }
 }

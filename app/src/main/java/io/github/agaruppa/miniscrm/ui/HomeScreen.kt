@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -75,6 +76,7 @@ fun HomeScreen(
     config: CrmConfig,
     ui: CrmUiState,
     mcpRunningPort: Int?,
+    syncInProgress: Boolean,
     focusTrigger: Int,
     onQueryChange: (String) -> Unit,
     onSubmitSearch: (String) -> Unit,
@@ -84,6 +86,7 @@ fun HomeScreen(
     onOpenReport: (Long) -> Unit,
     onOpenWorkPlan: (Long) -> Unit,
     onOpenSettings: () -> Unit,
+    onSyncDriveNow: () -> Unit,
     onRefreshBoard: () -> Unit,
     onNewObject: (prefillName: String, prefillAddress: String) -> Unit,
     onNewClient: () -> Unit,
@@ -168,7 +171,27 @@ fun HomeScreen(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { onSubmitSearch(ui.query) }),
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
+                if (config.driveSyncEnabled && config.isDriveSyncConfigured) {
+                    IconButton(onClick = onSyncDriveNow, enabled = !syncInProgress) {
+                        if (syncInProgress) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                Icons.Default.CloudSync,
+                                contentDescription = "Синхронизировать Drive",
+                                tint = if (config.driveLastSyncError.isNotBlank()) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                    }
+                }
                 IconButton(onClick = onOpenSettings) {
                     Icon(Icons.Default.Settings, contentDescription = "Настройки")
                 }

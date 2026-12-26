@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material3.AlertDialog
@@ -86,6 +87,7 @@ fun ObjectDetailScreen(
     onNewContractor: (Long, String) -> Unit,
     onAddAttachment: (Long, String) -> Unit,
     onDeleteAttachment: (Long) -> Unit,
+    onDownloadAttachment: (CrmAttachment) -> Unit,
     onOpenExternalFile: (File, String) -> Unit,
     onCallPhone: (String) -> Unit,
     onOpenMaps: (String) -> Unit,
@@ -93,7 +95,7 @@ fun ObjectDetailScreen(
 ) {
     val obj = detail.obj
     var confirmDelete by remember { mutableStateOf(false) }
-    var viewingImage by remember { mutableStateOf<File?>(null) }
+    var viewingImage by remember { mutableStateOf<Pair<CrmAttachment, File>?>(null) }
 
     if (confirmDelete) {
         AlertDialog(
@@ -109,8 +111,12 @@ fun ObjectDetailScreen(
         )
     }
 
-    viewingImage?.let { imgFile ->
-        ImageViewerDialog(file = imgFile, onDismiss = { viewingImage = null })
+    viewingImage?.let { (att, imgFile) ->
+        ImageViewerDialog(
+            file = imgFile,
+            onDownload = { onDownloadAttachment(att) },
+            onDismiss = { viewingImage = null },
+        )
     }
 
     Scaffold(
@@ -346,7 +352,7 @@ fun ObjectDetailScreen(
                         .fillMaxWidth()
                         .clickable {
                             if (f.isFile) {
-                                if (att.isImage) viewingImage = f else onOpenExternalFile(f, att.mimeType.ifBlank { "*/*" })
+                                if (att.isImage) viewingImage = att to f else onOpenExternalFile(f, att.mimeType.ifBlank { "*/*" })
                             }
                         },
                 ) {
@@ -363,6 +369,11 @@ fun ObjectDetailScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                        if (f.isFile) {
+                            IconButton(onClick = { onDownloadAttachment(att) }) {
+                                Icon(Icons.Default.Download, contentDescription = "Скачать копию")
+                            }
                         }
                         IconButton(onClick = { onDeleteAttachment(att.id) }) {
                             Icon(Icons.Default.Delete, contentDescription = "Удалить вложение")
@@ -728,7 +739,11 @@ private fun LabeledLine(label: String, value: String) {
 }
 
 @Composable
-private fun ImageViewerDialog(file: File, onDismiss: () -> Unit) {
+private fun ImageViewerDialog(
+    file: File,
+    onDownload: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val bmp = remember(file.absolutePath) { runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -769,13 +784,18 @@ private fun ImageViewerDialog(file: File, onDismiss: () -> Unit) {
                     modifier = Modifier.align(Alignment.Center),
                 )
             }
-            IconButton(
-                onClick = onDismiss,
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Default.Close, contentDescription = "Закрыть", tint = Color.White)
+                IconButton(onClick = onDownload) {
+                    Icon(Icons.Default.Download, contentDescription = "Скачать копию", tint = Color.White)
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Закрыть", tint = Color.White)
+                }
             }
         }
     }

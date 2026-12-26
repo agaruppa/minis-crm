@@ -24,7 +24,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -49,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import io.github.agaruppa.miniscrm.BuildConfig
 import io.github.agaruppa.miniscrm.data.CrmConfig
 import io.github.agaruppa.miniscrm.mcp.CrmMcpServer
+import io.github.agaruppa.miniscrm.sync.DriveSyncScript
 import io.github.agaruppa.miniscrm.ui.settings.MinisBottomSheet
 import io.github.agaruppa.miniscrm.ui.settings.PickerOptionRow
 import io.github.agaruppa.miniscrm.ui.settings.SectionHeader
@@ -69,6 +72,16 @@ private enum class CrmSettingsCategory(
         title = "Оформление",
         subtitle = "Тема оформления, масштаб шрифта",
         icon = Icons.Filled.Palette,
+    ),
+    SYNC(
+        title = "Синхронизация Drive",
+        subtitle = "Общая папка Google Drive, автосинк с другим пользователем",
+        icon = Icons.Filled.CloudSync,
+    ),
+    SECURITY(
+        title = "Безопасность",
+        subtitle = "Защита отпечатком пальца, скрытие фото от галереи",
+        icon = Icons.Filled.Fingerprint,
     ),
     BOARD(
         title = "Online Board",
@@ -115,9 +128,20 @@ fun SettingsScreen(
     mcpRunningBindHost: String?,
     mcpLastError: String?,
     mcpSuggestedPort: Int?,
+    syncInProgress: Boolean,
+    canUseBiometrics: Boolean,
     hasStorageAccess: Boolean,
     onBack: () -> Unit,
     onRequestStorageAccess: () -> Unit,
+    onBiometricLockChange: (Boolean) -> Unit,
+    onDriveSyncEnabledChange: (Boolean) -> Unit,
+    onDriveSyncUrlChange: (String) -> Unit,
+    onDriveSyncTokenChange: (String) -> Unit,
+    onGenerateDriveSyncToken: () -> String,
+    onDriveSyncDeviceNameChange: (String) -> Unit,
+    onDriveSyncAttachmentsChange: (Boolean) -> Unit,
+    onTestDriveSyncConnection: () -> Unit,
+    onSyncDriveNow: () -> Unit,
     onMcpEnabledChange: (Boolean) -> Unit,
     onMcpPortChange: (Int) -> Unit,
     onPickFreeMcpPort: () -> Unit,
@@ -157,6 +181,10 @@ fun SettingsScreen(
     var showImportFileSheet by remember { mutableStateOf(false) }
     var showImportPathSheet by remember { mutableStateOf(false) }
     var showUpdatesDirSheet by remember { mutableStateOf(false) }
+    var showDriveUrlSheet by remember { mutableStateOf(false) }
+    var showDriveTokenSheet by remember { mutableStateOf(false) }
+    var showDriveDeviceNameSheet by remember { mutableStateOf(false) }
+    var showDriveScriptSheet by remember { mutableStateOf(false) }
 
     val reachableUrls = remember(mcpRunningPort, mcpRunningBindHost, config.mcpPort, config.bindHost) {
         CrmMcpServer.detectReachableUrls(
@@ -216,6 +244,7 @@ fun SettingsScreen(
                         null -> {
                             CrmSettingsCategory.entries.forEach { cat ->
                                 val attention = when (cat) {
+                                    CrmSettingsCategory.SYNC -> config.driveSyncEnabled && config.driveLastSyncError.isNotBlank()
                                     CrmSettingsCategory.MCP -> mcpLastError != null
                                     CrmSettingsCategory.BACKUP -> !hasStorageAccess
                                     CrmSettingsCategory.UPDATES -> ui.pendingUpdate != null
@@ -251,6 +280,98 @@ fun SettingsScreen(
                                 value = config.fontScale,
                                 onValueChange = onFontScaleChange,
                                 valueRange = 0.85f..1.35f,
+                            )
+                        }
+
+                        CrmSettingsCategory.SYNC -> {
+                            SectionHeader("Сквозная синхронизация")
+                            SettingsToggle(
+                                title = "Автосинхронизация Drive",
+                                subtitle = "При открытии приложения и после правок (включая MCP)",
+                                checked = config.driveSyncEnabled,
+                                onCheckedChange = onDriveSyncEnabledChange,
+                            )
+                            val syncStatusSubtitle = when {
+                                syncInProgress -> "Синхронизация выполняется…"
+                                config.driveLastSyncError.isNotBlank() -> "Ошибка: ${config.driveLastSyncError}"
+                                config.driveLastSyncAt.isNotBlank() -> "${config.driveLastSyncAt} · ${config.driveLastSyncSummary.ifBlank { "OK" }}"
+                                else -> "Ещё не выполнялась"
+                            }
+                            SettingsAction(
+                                title = "Синхронизировать сейчас",
+                                subtitle = syncStatusSubtitle,
+                                titleColor = if (config.driveLastSyncError.isNotBlank() && !syncInProgress) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                enabled = !syncInProgress && config.isDriveSyncConfigured,
+                                onClick = onSyncDriveNow,
+                            )
+
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Подключение к расшаренной папке")
+                            SettingsAction(
+                                title = "URL скрипта Google Drive",
+                                subtitle = config.driveSyncUrl.ifBlank { "Не задан (нажмите, чтобы вставить Web App URL)" },
+                                onClick = { showDriveUrlSheet = true },
+                            )
+                            SettingsAction(
+                                title = "Токен доступа (общий)",
+                                subtitle = if (config.driveSyncToken.isBlank()) {
+                                    "Не задан"
+                                } else {
+                                    "••••${config.driveSyncToken.takeLast(6)} (нажмите для настройки)"
+                                },
+                                onClick = { showDriveTokenSheet = true },
+                            )
+                            SettingsAction(
+                                title = "Имя устройства",
+                                subtitle = config.driveSyncDeviceName.ifBlank { "Android" },
+                                onClick = { showDriveDeviceNameSheet = true },
+                            )
+                            SettingsToggle(
+                                title = "Синхронизировать фото крыш и PDF",
+                                subtitle = "Двусторонняя передача вложений в папку files/ на Drive",
+                                checked = config.driveSyncAttachments,
+                                onCheckedChange = onDriveSyncAttachmentsChange,
+                            )
+                            SettingsAction(
+                                title = "Проверить подключение",
+                                subtitle = "Проверить доступ к расшаренной папке Google Drive",
+                                enabled = !ui.busy && config.isDriveSyncConfigured,
+                                onClick = onTestDriveSyncConnection,
+                            )
+
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Настройка моста Google Apps Script")
+                            SettingsAction(
+                                title = "Скрипт Code.gs и инструкция",
+                                subtitle = "Одноразовая настройка общей папки Drive за 2 минуты",
+                                onClick = { showDriveScriptSheet = true },
+                            )
+                        }
+
+                        CrmSettingsCategory.SECURITY -> {
+                            SectionHeader("Защита входа")
+                            SettingsToggle(
+                                title = "Вход по отпечатку пальца",
+                                subtitle = if (canUseBiometrics) {
+                                    "Запрашивать отпечаток при запуске и возврате. MCP-сервер для ИИ продолжает работать без ограничений."
+                                } else {
+                                    "На устройстве не настроен отпечаток пальца или PIN-код экрана"
+                                },
+                                checked = config.biometricLockEnabled,
+                                onCheckedChange = onBiometricLockChange,
+                            )
+
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Конфиденциальность файлов")
+                            Text(
+                                text = "Папка вложений и папка бэкапов защищены файлом .nomedia — фото крыш не попадают в общую галерею Android. При скачивании копия сохраняется в Pictures/MinisCRM, а оригинал остаётся в приложении.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
                             )
                         }
 
@@ -806,6 +927,126 @@ fun SettingsScreen(
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Сохранить") }
+        }
+    }
+
+    if (showDriveUrlSheet) {
+        var urlInput by remember(config.driveSyncUrl) { mutableStateOf(config.driveSyncUrl) }
+        MinisBottomSheet(
+            title = "URL скрипта Google Drive",
+            onDismiss = { showDriveUrlSheet = false },
+        ) {
+            Text(
+                text = "Вставьте Web App URL, полученный после развёртывания Code.gs (https://script.google.com/macros/s/.../exec).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = urlInput,
+                onValueChange = { urlInput = it },
+                label = { Text("Web App URL") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    onDriveSyncUrlChange(urlInput)
+                    showDriveUrlSheet = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Сохранить") }
+        }
+    }
+
+    if (showDriveTokenSheet) {
+        var tokenInput by remember(config.driveSyncToken) { mutableStateOf(config.driveSyncToken) }
+        MinisBottomSheet(
+            title = "Токен синхронизации Drive",
+            onDismiss = { showDriveTokenSheet = false },
+        ) {
+            Text(
+                text = "Одинаковый секретный токен вводится в Code.gs (SYNC_TOKEN) и на обоих телефонах.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = tokenInput,
+                onValueChange = { tokenInput = it },
+                label = { Text("Секретный токен") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { tokenInput = onGenerateDriveSyncToken() },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Сгенерировать") }
+                OutlinedButton(
+                    onClick = { onCopyText("Токен Drive", tokenInput) },
+                    enabled = tokenInput.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                ) { Text("Копировать") }
+            }
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = {
+                    onDriveSyncTokenChange(tokenInput)
+                    showDriveTokenSheet = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Сохранить") }
+        }
+    }
+
+    if (showDriveDeviceNameSheet) {
+        var nameInput by remember(config.driveSyncDeviceName) { mutableStateOf(config.driveSyncDeviceName) }
+        MinisBottomSheet(
+            title = "Имя устройства",
+            onDismiss = { showDriveDeviceNameSheet = false },
+        ) {
+            OutlinedTextField(
+                value = nameInput,
+                onValueChange = { nameInput = it },
+                label = { Text("Например: Телефон Андрея") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    onDriveSyncDeviceNameChange(nameInput)
+                    showDriveDeviceNameSheet = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Сохранить") }
+        }
+    }
+
+    if (showDriveScriptSheet) {
+        MinisBottomSheet(
+            title = "Скрипт Google Drive (Code.gs)",
+            onDismiss = { showDriveScriptSheet = false },
+        ) {
+            Text(
+                text = DriveSyncScript.SETUP_GUIDE_RU.trim(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    onCopyText("Скрипт Code.gs", DriveSyncScript.APPS_SCRIPT_SOURCE)
+                    showDriveScriptSheet = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Скопировать код Code.gs") }
         }
     }
 }

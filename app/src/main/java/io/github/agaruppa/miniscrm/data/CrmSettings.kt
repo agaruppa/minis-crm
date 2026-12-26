@@ -1,6 +1,7 @@
 package io.github.agaruppa.miniscrm.data
 
 import android.content.Context
+import android.os.Build
 import android.os.Environment
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -35,9 +36,22 @@ data class CrmConfig(
     val boardNotifyEnabled: Boolean = false,
     val boardNotifyHour: Int = 6,
     val boardNotifyMinute: Int = 30,
+    val biometricLockEnabled: Boolean = false,
+    val driveSyncEnabled: Boolean = false,
+    val driveSyncUrl: String = "",
+    val driveSyncToken: String = "",
+    val driveSyncDeviceId: String = "",
+    val driveSyncDeviceName: String = "",
+    val driveSyncAttachments: Boolean = true,
+    val driveLastSyncAt: String = "",
+    val driveLastSyncSummary: String = "",
+    val driveLastSyncError: String = "",
 ) {
     val bindHost: String
         get() = if (mcpBindMode == BIND_LOCALHOST) "127.0.0.1" else "0.0.0.0"
+
+    val isDriveSyncConfigured: Boolean
+        get() = driveSyncUrl.isNotBlank() && driveSyncToken.isNotBlank()
 
     companion object {
         const val DEFAULT_MCP_PORT = 8797
@@ -66,6 +80,16 @@ class CrmSettingsStore(private val context: Context) {
         val BOARD_NOTIFY_ENABLED = booleanPreferencesKey("board_notify_enabled")
         val BOARD_NOTIFY_HOUR = intPreferencesKey("board_notify_hour")
         val BOARD_NOTIFY_MINUTE = intPreferencesKey("board_notify_minute")
+        val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
+        val DRIVE_SYNC_ENABLED = booleanPreferencesKey("drive_sync_enabled")
+        val DRIVE_SYNC_URL = stringPreferencesKey("drive_sync_url")
+        val DRIVE_SYNC_TOKEN = stringPreferencesKey("drive_sync_token")
+        val DRIVE_SYNC_DEVICE_ID = stringPreferencesKey("drive_sync_device_id")
+        val DRIVE_SYNC_DEVICE_NAME = stringPreferencesKey("drive_sync_device_name")
+        val DRIVE_SYNC_ATTACHMENTS = booleanPreferencesKey("drive_sync_attachments")
+        val DRIVE_LAST_SYNC_AT = stringPreferencesKey("drive_last_sync_at")
+        val DRIVE_LAST_SYNC_SUMMARY = stringPreferencesKey("drive_last_sync_summary")
+        val DRIVE_LAST_SYNC_ERROR = stringPreferencesKey("drive_last_sync_error")
     }
 
     val defaultBackupDir: String by lazy {
@@ -102,7 +126,20 @@ class CrmSettingsStore(private val context: Context) {
         boardNotifyEnabled = p[Keys.BOARD_NOTIFY_ENABLED] ?: false,
         boardNotifyHour = (p[Keys.BOARD_NOTIFY_HOUR] ?: 6).coerceIn(0, 23),
         boardNotifyMinute = (p[Keys.BOARD_NOTIFY_MINUTE] ?: 30).coerceIn(0, 59),
+        biometricLockEnabled = p[Keys.BIOMETRIC_LOCK_ENABLED] ?: false,
+        driveSyncEnabled = p[Keys.DRIVE_SYNC_ENABLED] ?: false,
+        driveSyncUrl = p[Keys.DRIVE_SYNC_URL] ?: "",
+        driveSyncToken = p[Keys.DRIVE_SYNC_TOKEN] ?: "",
+        driveSyncDeviceId = p[Keys.DRIVE_SYNC_DEVICE_ID] ?: "",
+        driveSyncDeviceName = p[Keys.DRIVE_SYNC_DEVICE_NAME]?.takeIf { it.isNotBlank() } ?: defaultDeviceName(),
+        driveSyncAttachments = p[Keys.DRIVE_SYNC_ATTACHMENTS] ?: true,
+        driveLastSyncAt = p[Keys.DRIVE_LAST_SYNC_AT] ?: "",
+        driveLastSyncSummary = p[Keys.DRIVE_LAST_SYNC_SUMMARY] ?: "",
+        driveLastSyncError = p[Keys.DRIVE_LAST_SYNC_ERROR] ?: "",
     )
+
+    private fun defaultDeviceName(): String =
+        Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
 
     suspend fun setBackupDir(path: String) {
         context.crmDataStore.edit { it[Keys.BACKUP_DIR] = path.trim() }
@@ -199,5 +236,61 @@ class CrmSettingsStore(private val context: Context) {
             it[Keys.BOARD_NOTIFY_HOUR] = hour.coerceIn(0, 23)
             it[Keys.BOARD_NOTIFY_MINUTE] = minute.coerceIn(0, 59)
         }
+    }
+
+    suspend fun setBiometricLockEnabled(enabled: Boolean) {
+        context.crmDataStore.edit { it[Keys.BIOMETRIC_LOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setDriveSyncEnabled(enabled: Boolean) {
+        context.crmDataStore.edit { it[Keys.DRIVE_SYNC_ENABLED] = enabled }
+    }
+
+    suspend fun setDriveSyncUrl(url: String) {
+        context.crmDataStore.edit { it[Keys.DRIVE_SYNC_URL] = url.trim() }
+    }
+
+    suspend fun setDriveSyncToken(token: String) {
+        context.crmDataStore.edit { it[Keys.DRIVE_SYNC_TOKEN] = token.trim() }
+    }
+
+    suspend fun setDriveSyncDeviceName(name: String) {
+        context.crmDataStore.edit { it[Keys.DRIVE_SYNC_DEVICE_NAME] = name.trim() }
+    }
+
+    suspend fun setDriveSyncAttachments(enabled: Boolean) {
+        context.crmDataStore.edit { it[Keys.DRIVE_SYNC_ATTACHMENTS] = enabled }
+    }
+
+    suspend fun ensureDriveDeviceId(): String {
+        var result = ""
+        context.crmDataStore.edit { prefs ->
+            val existing = prefs[Keys.DRIVE_SYNC_DEVICE_ID].orEmpty()
+            result = if (existing.length >= 8) existing else generateShortId()
+            prefs[Keys.DRIVE_SYNC_DEVICE_ID] = result
+        }
+        return result
+    }
+
+    fun generateSyncToken(): String = generateToken()
+
+    suspend fun recordDriveSyncSuccess(timestamp: String, summary: String) {
+        context.crmDataStore.edit {
+            it[Keys.DRIVE_LAST_SYNC_AT] = timestamp
+            it[Keys.DRIVE_LAST_SYNC_SUMMARY] = summary
+            it[Keys.DRIVE_LAST_SYNC_ERROR] = ""
+        }
+    }
+
+    suspend fun recordDriveSyncError(error: String) {
+        context.crmDataStore.edit {
+            it[Keys.DRIVE_LAST_SYNC_ERROR] = error.take(300)
+        }
+    }
+
+    private fun generateShortId(): String {
+        val bytes = ByteArray(8)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 }

@@ -4,16 +4,27 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import io.github.agaruppa.miniscrm.data.AttachmentExporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+import java.util.UUID
+
+data class SyncMergeStats(
+    val upserted: Int = 0,
+    val deleted: Int = 0,
+) {
+    val totalChanges: Int get() = upserted + deleted
+}
 
 class CrmRepository(
     private val context: Context,
@@ -23,8 +34,14 @@ class CrmRepository(
     private val _dataVersion = MutableStateFlow(0L)
     val dataVersion: StateFlow<Long> = _dataVersion.asStateFlow()
 
+    private val _localMutationVersion = MutableStateFlow(0L)
+    val localMutationVersion: StateFlow<Long> = _localMutationVersion.asStateFlow()
+
     val attachmentsRoot: File by lazy {
-        File(context.filesDir, "attachments").apply { mkdirs() }
+        File(context.filesDir, "attachments").apply {
+            mkdirs()
+            AttachmentExporter.ensureNoMedia(this)
+        }
     }
 
     val databaseFile: File
@@ -33,14 +50,37 @@ class CrmRepository(
     fun resolveAttachmentFile(att: CrmAttachment): File =
         File(attachmentsRoot, att.relativePath.trimStart('/'))
 
-    private fun bumpVersion() {
+    private fun bumpVersion(isLocalMutation: Boolean = true) {
         _dataVersion.value = _dataVersion.value + 1
+        if (isLocalMutation) {
+            _localMutationVersion.value = _localMutationVersion.value + 1
+        }
     }
 
-    private fun nowIso(): String =
-        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
-            .withZone(ZoneId.systemDefault())
-            .format(Instant.now())
+    private fun nowIso(): String = Instant.now().toString()
+
+    private fun newUid(): String = UUID.randomUUID().toString()
+
+    private fun recordTombstoneLocked(db: SQLiteDatabase, entityType: String, syncUid: String, deletedAt: String = nowIso()) {
+        val uid = syncUid.trim()
+        if (uid.isEmpty()) return
+        db.insertWithOnConflict(
+            "sync_tombstones",
+            null,
+            ContentValues().apply {
+                put("entity_type", entityType)
+                put("sync_uid", uid)
+                put("deleted_at", deletedAt)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    private fun clearTombstoneLocked(db: SQLiteDatabase, entityType: String, syncUid: String) {
+        val uid = syncUid.trim()
+        if (uid.isEmpty()) return
+        db.delete("sync_tombstones", "entity_type = ? AND sync_uid = ?", arrayOf(entityType, uid))
+    }
 
     private fun todayIso(): String = LocalDate.now().toString()
 
@@ -139,7 +179,9 @@ class CrmRepository(
             } else {
                 findClientByNameLocked(db, name)
             }
+            val uid = client.syncUid.trim().ifBlank { existing?.syncUid?.ifBlank { newUid() } ?: newUid() }
             val cv = ContentValues().apply {
+                put("sync_uid", uid)
                 put("name", name)
                 put("phone", client.phone.trim())
                 put("address", client.address.trim())
@@ -147,6 +189,7 @@ class CrmRepository(
                 put("notes", client.notes.trim())
                 put("updated_at", now)
             }
+            clearTombstoneLocked(db, "client", uid)
             val id = if (existing != null) {
                 db.update("clients", cv, "id = ?", arrayOf(existing.id.toString()))
                 if (!existing.name.equals(name, ignoreCase = false)) {
@@ -172,9 +215,14 @@ class CrmRepository(
     suspend fun deleteClient(id: Long): Boolean = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val db = helper.writableDatabase
+            val existing = db.rawQuery("SELECT * FROM clients WHERE id = ?", arrayOf(id.toString()))
+                .use { if (it.moveToFirst()) readClient(it) else null }
             val rows = db.delete("clients", "id = ?", arrayOf(id.toString()))
             removeFtsLocked(db, CrmEntityType.CLIENT, id)
-            if (rows > 0) bumpVersion()
+            if (rows > 0) {
+                existing?.let { recordTombstoneLocked(db, "client", it.syncUid) }
+                bumpVersion()
+            }
             rows > 0
         }
     }
@@ -287,7 +335,9 @@ class CrmRepository(
                 }
             }
 
+            val uid = obj.syncUid.trim().ifBlank { existing?.syncUid?.ifBlank { newUid() } ?: newUid() }
             val cv = ContentValues().apply {
+                put("sync_uid", uid)
                 put("name", name)
                 if (resolvedClientId != null) put("client_id", resolvedClientId) else putNull("client_id")
                 put("owner_name", resolvedOwnerName)
@@ -308,6 +358,7 @@ class CrmRepository(
                 put("notes", obj.notes.trim())
                 put("updated_at", now)
             }
+            clearTombstoneLocked(db, "object", uid)
 
             val id = if (existing != null) {
                 db.update("objects", cv, "id = ?", arrayOf(existing.id.toString()))
@@ -333,9 +384,18 @@ class CrmRepository(
     suspend fun deleteObject(id: Long): Boolean = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val db = helper.writableDatabase
+            val existing = db.rawQuery("SELECT * FROM objects WHERE id = ?", arrayOf(id.toString()))
+                .use { if (it.moveToFirst()) readObject(it) else null }
+            val cascadedAttachments = db.rawQuery("SELECT * FROM attachments WHERE object_id = ?", arrayOf(id.toString()))
+                .use { readAttachments(it) }
             val rows = db.delete("objects", "id = ?", arrayOf(id.toString()))
             removeFtsLocked(db, CrmEntityType.OBJECT, id)
-            if (rows > 0) bumpVersion()
+            if (rows > 0) {
+                val now = nowIso()
+                existing?.let { recordTombstoneLocked(db, "object", it.syncUid, now) }
+                cascadedAttachments.forEach { recordTombstoneLocked(db, "attachment", it.syncUid, now) }
+                bumpVersion()
+            }
             rows > 0
         }
     }
@@ -410,8 +470,14 @@ class CrmRepository(
                     }
                 }
 
+                val existingReport = if (report.id > 0) {
+                    db.rawQuery("SELECT * FROM reports WHERE id = ?", arrayOf(report.id.toString()))
+                        .use { if (it.moveToFirst()) readReport(it) else null }
+                } else null
+                val uid = report.syncUid.trim().ifBlank { existingReport?.syncUid?.ifBlank { newUid() } ?: newUid() }
                 val reportDate = report.date.trim().ifBlank { todayIso() }
                 val cv = ContentValues().apply {
+                    put("sync_uid", uid)
                     put("title", report.title.trim())
                     if (objId != null) put("object_id", objId) else putNull("object_id")
                     put("object_name", objName)
@@ -426,6 +492,7 @@ class CrmRepository(
                     put("body", report.body.trim())
                     put("updated_at", now)
                 }
+                clearTombstoneLocked(db, "report", uid)
 
                 val id = if (report.id > 0) {
                     db.update("reports", cv, "id = ?", arrayOf(report.id.toString()))
@@ -457,9 +524,14 @@ class CrmRepository(
     suspend fun deleteReport(id: Long): Boolean = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val db = helper.writableDatabase
+            val existing = db.rawQuery("SELECT * FROM reports WHERE id = ?", arrayOf(id.toString()))
+                .use { if (it.moveToFirst()) readReport(it) else null }
             val rows = db.delete("reports", "id = ?", arrayOf(id.toString()))
             removeFtsLocked(db, CrmEntityType.REPORT, id)
-            if (rows > 0) bumpVersion()
+            if (rows > 0) {
+                existing?.let { recordTombstoneLocked(db, "report", it.syncUid) }
+                bumpVersion()
+            }
             rows > 0
         }
     }
@@ -513,7 +585,13 @@ class CrmRepository(
                 }
             }
 
+            val existingTenant = if (tenant.id > 0) {
+                db.rawQuery("SELECT * FROM tenants WHERE id = ?", arrayOf(tenant.id.toString()))
+                    .use { if (it.moveToFirst()) readTenant(it) else null }
+            } else null
+            val uid = tenant.syncUid.trim().ifBlank { existingTenant?.syncUid?.ifBlank { newUid() } ?: newUid() }
             val cv = ContentValues().apply {
+                put("sync_uid", uid)
                 put("name", tenant.name.trim())
                 if (objId != null) put("object_id", objId) else putNull("object_id")
                 put("building_name", building)
@@ -527,6 +605,7 @@ class CrmRepository(
                 put("created", tenant.created.trim().ifBlank { todayIso() })
                 put("updated_at", now)
             }
+            clearTombstoneLocked(db, "tenant", uid)
             val id = if (tenant.id > 0) {
                 db.update("tenants", cv, "id = ?", arrayOf(tenant.id.toString()))
                 tenant.id
@@ -544,9 +623,14 @@ class CrmRepository(
     suspend fun deleteTenant(id: Long): Boolean = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val db = helper.writableDatabase
+            val existing = db.rawQuery("SELECT * FROM tenants WHERE id = ?", arrayOf(id.toString()))
+                .use { if (it.moveToFirst()) readTenant(it) else null }
             val rows = db.delete("tenants", "id = ?", arrayOf(id.toString()))
             removeFtsLocked(db, CrmEntityType.TENANT, id)
-            if (rows > 0) bumpVersion()
+            if (rows > 0) {
+                existing?.let { recordTombstoneLocked(db, "tenant", it.syncUid) }
+                bumpVersion()
+            }
             rows > 0
         }
     }
@@ -592,7 +676,13 @@ class CrmRepository(
                 building = resolvedObj.name
             }
 
+            val existingContractor = if (contractor.id > 0) {
+                db.rawQuery("SELECT * FROM contractors WHERE id = ?", arrayOf(contractor.id.toString()))
+                    .use { if (it.moveToFirst()) readContractor(it) else null }
+            } else null
+            val uid = contractor.syncUid.trim().ifBlank { existingContractor?.syncUid?.ifBlank { newUid() } ?: newUid() }
             val cv = ContentValues().apply {
+                put("sync_uid", uid)
                 put("company", company)
                 put("role", contractor.role.trim())
                 if (objId != null) put("object_id", objId) else putNull("object_id")
@@ -602,6 +692,7 @@ class CrmRepository(
                 put("notes", contractor.notes.trim())
                 put("updated_at", now)
             }
+            clearTombstoneLocked(db, "contractor", uid)
             val id = if (contractor.id > 0) {
                 db.update("contractors", cv, "id = ?", arrayOf(contractor.id.toString()))
                 contractor.id
@@ -619,9 +710,14 @@ class CrmRepository(
     suspend fun deleteContractor(id: Long): Boolean = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val db = helper.writableDatabase
+            val existing = db.rawQuery("SELECT * FROM contractors WHERE id = ?", arrayOf(id.toString()))
+                .use { if (it.moveToFirst()) readContractor(it) else null }
             val rows = db.delete("contractors", "id = ?", arrayOf(id.toString()))
             removeFtsLocked(db, CrmEntityType.CONTRACTOR, id)
-            if (rows > 0) bumpVersion()
+            if (rows > 0) {
+                existing?.let { recordTombstoneLocked(db, "contractor", it.syncUid) }
+                bumpVersion()
+            }
             rows > 0
         }
     }
@@ -669,7 +765,13 @@ class CrmRepository(
                 objName = resolvedObj.name
             }
 
+            val existingPlan = if (plan.id > 0) {
+                db.rawQuery("SELECT * FROM work_plans WHERE id = ?", arrayOf(plan.id.toString()))
+                    .use { if (it.moveToFirst()) readWorkPlan(it) else null }
+            } else null
+            val uid = plan.syncUid.trim().ifBlank { existingPlan?.syncUid?.ifBlank { newUid() } ?: newUid() }
             val cv = ContentValues().apply {
+                put("sync_uid", uid)
                 put("title", plan.title.trim())
                 if (objId != null) put("object_id", objId) else putNull("object_id")
                 put("object_name", objName)
@@ -677,6 +779,7 @@ class CrmRepository(
                 put("body", plan.body.trim())
                 put("updated_at", now)
             }
+            clearTombstoneLocked(db, "work_plan", uid)
             val id = if (plan.id > 0) {
                 db.update("work_plans", cv, "id = ?", arrayOf(plan.id.toString()))
                 plan.id
@@ -694,9 +797,14 @@ class CrmRepository(
     suspend fun deleteWorkPlan(id: Long): Boolean = withContext(Dispatchers.IO) {
         synchronized(lock) {
             val db = helper.writableDatabase
+            val existing = db.rawQuery("SELECT * FROM work_plans WHERE id = ?", arrayOf(id.toString()))
+                .use { if (it.moveToFirst()) readWorkPlan(it) else null }
             val rows = db.delete("work_plans", "id = ?", arrayOf(id.toString()))
             removeFtsLocked(db, CrmEntityType.WORK_PLAN, id)
-            if (rows > 0) bumpVersion()
+            if (rows > 0) {
+                existing?.let { recordTombstoneLocked(db, "work_plan", it.syncUid) }
+                bumpVersion()
+            }
             rows > 0
         }
     }
@@ -726,7 +834,9 @@ class CrmRepository(
                     objName = it.name
                 }
             }
+            val uid = att.syncUid.trim().ifBlank { newUid() }
             val cv = ContentValues().apply {
+                put("sync_uid", uid)
                 if (objId != null) put("object_id", objId) else putNull("object_id")
                 put("object_name", objName)
                 if (att.reportId != null) put("report_id", att.reportId) else putNull("report_id")
@@ -737,6 +847,7 @@ class CrmRepository(
                 put("notes", att.notes.trim())
                 put("created_at", att.createdAt.ifBlank { nowIso() })
             }
+            clearTombstoneLocked(db, "attachment", uid)
             val id = db.insertOrThrow("attachments", null, cv)
             val saved = db.rawQuery("SELECT * FROM attachments WHERE id = ?", arrayOf(id.toString()))
                 .use { it.moveToFirst(); readAttachment(it) }
@@ -754,7 +865,10 @@ class CrmRepository(
             if (deleteFile && existing != null) {
                 runCatching { resolveAttachmentFile(existing).delete() }
             }
-            if (rows > 0) bumpVersion()
+            if (rows > 0) {
+                existing?.let { recordTombstoneLocked(db, "attachment", it.syncUid) }
+                bumpVersion()
+            }
             rows > 0
         }
     }
@@ -857,6 +971,7 @@ class CrmRepository(
                 db.delete("reports", null, null)
                 db.delete("objects", null, null)
                 db.delete("clients", null, null)
+                db.delete("sync_tombstones", null, null)
                 db.delete("crm_fts", null, null)
                 db.setTransactionSuccessful()
             } finally {
@@ -1008,6 +1123,7 @@ class CrmRepository(
 
     private fun readClient(c: Cursor) = CrmClient(
         id = c.lng("id"),
+        syncUid = c.str("sync_uid"),
         name = c.str("name"),
         phone = c.str("phone"),
         address = c.str("address"),
@@ -1024,6 +1140,7 @@ class CrmRepository(
 
     private fun readObject(c: Cursor) = CrmObject(
         id = c.lng("id"),
+        syncUid = c.str("sync_uid"),
         name = c.str("name"),
         clientId = c.lngOrNull("client_id"),
         ownerName = c.str("owner_name"),
@@ -1053,6 +1170,7 @@ class CrmRepository(
 
     private fun readReport(c: Cursor) = CrmReport(
         id = c.lng("id"),
+        syncUid = c.str("sync_uid"),
         title = c.str("title"),
         objectId = c.lngOrNull("object_id"),
         objectName = c.str("object_name"),
@@ -1076,6 +1194,7 @@ class CrmRepository(
 
     private fun readTenant(c: Cursor) = CrmTenant(
         id = c.lng("id"),
+        syncUid = c.str("sync_uid"),
         name = c.str("name"),
         objectId = c.lngOrNull("object_id"),
         buildingName = c.str("building_name"),
@@ -1098,6 +1217,7 @@ class CrmRepository(
 
     private fun readContractor(c: Cursor) = CrmContractor(
         id = c.lng("id"),
+        syncUid = c.str("sync_uid"),
         company = c.str("company"),
         role = c.str("role"),
         objectId = c.lngOrNull("object_id"),
@@ -1116,6 +1236,7 @@ class CrmRepository(
 
     private fun readWorkPlan(c: Cursor) = CrmWorkPlan(
         id = c.lng("id"),
+        syncUid = c.str("sync_uid"),
         title = c.str("title"),
         objectId = c.lngOrNull("object_id"),
         objectName = c.str("object_name"),
@@ -1132,6 +1253,7 @@ class CrmRepository(
 
     private fun readAttachment(c: Cursor) = CrmAttachment(
         id = c.lng("id"),
+        syncUid = c.str("sync_uid"),
         objectId = c.lngOrNull("object_id"),
         objectName = c.str("object_name"),
         reportId = c.lngOrNull("report_id"),
@@ -1147,5 +1269,551 @@ class CrmRepository(
         val out = ArrayList<CrmAttachment>(c.count)
         while (c.moveToNext()) out += readAttachment(c)
         return out
+    }
+
+    // ---------- MULTI-USER SYNC EXPORT & LWW MERGE ----------
+
+    suspend fun exportSyncStateJson(deviceId: String, deviceName: String): JSONObject = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val db = helper.readableDatabase
+            val clients = db.rawQuery("SELECT * FROM clients", null).use { readClients(it) }
+            val objects = db.rawQuery("SELECT * FROM objects", null).use { readObjects(it) }
+            val reports = db.rawQuery("SELECT * FROM reports", null).use { readReports(it) }
+            val tenants = db.rawQuery("SELECT * FROM tenants", null).use { readTenants(it) }
+            val contractors = db.rawQuery("SELECT * FROM contractors", null).use { readContractors(it) }
+            val workPlans = db.rawQuery("SELECT * FROM work_plans", null).use { readWorkPlans(it) }
+            val attachments = db.rawQuery("SELECT * FROM attachments", null).use { readAttachments(it) }
+            val tombstones = readTombstonesLocked(db)
+
+            val clientUidById = clients.associate { it.id to it.syncUid }
+            val objectUidById = objects.associate { it.id to it.syncUid }
+            val reportUidById = reports.associate { it.id to it.syncUid }
+
+            JSONObject()
+                .put("format", "minis-crm-sync-v1")
+                .put("device_id", deviceId)
+                .put("device_name", deviceName)
+                .put("exported_at", nowIso())
+                .put("clients", JSONArray(clients.map { it.toJson() }))
+                .put(
+                    "objects",
+                    JSONArray(
+                        objects.map { o ->
+                            o.toJson().put("client_sync_uid", o.clientId?.let { clientUidById[it] } ?: "")
+                        },
+                    ),
+                )
+                .put(
+                    "reports",
+                    JSONArray(
+                        reports.map { r ->
+                            r.toJson(includeBody = true)
+                                .put("object_sync_uid", r.objectId?.let { objectUidById[it] } ?: "")
+                                .put("client_sync_uid", r.clientId?.let { clientUidById[it] } ?: "")
+                        },
+                    ),
+                )
+                .put(
+                    "tenants",
+                    JSONArray(
+                        tenants.map { t ->
+                            t.toJson()
+                                .put("object_sync_uid", t.objectId?.let { objectUidById[it] } ?: "")
+                                .put("client_sync_uid", t.clientId?.let { clientUidById[it] } ?: "")
+                        },
+                    ),
+                )
+                .put(
+                    "contractors",
+                    JSONArray(
+                        contractors.map { c ->
+                            c.toJson().put("object_sync_uid", c.objectId?.let { objectUidById[it] } ?: "")
+                        },
+                    ),
+                )
+                .put(
+                    "work_plans",
+                    JSONArray(
+                        workPlans.map { w ->
+                            w.toJson(includeBody = true)
+                                .put("object_sync_uid", w.objectId?.let { objectUidById[it] } ?: "")
+                        },
+                    ),
+                )
+                .put(
+                    "attachments",
+                    JSONArray(
+                        attachments.map { a ->
+                            a.toJson()
+                                .put("object_sync_uid", a.objectId?.let { objectUidById[it] } ?: "")
+                                .put("report_sync_uid", a.reportId?.let { reportUidById[it] } ?: "")
+                        },
+                    ),
+                )
+                .put("tombstones", JSONArray(tombstones.map { it.toJson() }))
+        }
+    }
+
+    suspend fun mergeRemoteSyncState(remoteRoot: JSONObject): SyncMergeStats = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val db = helper.writableDatabase
+            var upserted = 0
+            var deleted = 0
+            val filesToDelete = ArrayList<File>()
+
+            db.beginTransaction()
+            try {
+                // 1. Merge tombstones
+                val tombstones = HashMap<Pair<String, String>, String>()
+                for (t in readTombstonesLocked(db)) {
+                    tombstones[t.entityType to t.syncUid] = t.deletedAt
+                }
+                remoteRoot.optJSONArray("tombstones")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val type = o.optString("entity_type", "").trim()
+                        val uid = o.optString("sync_uid", "").trim()
+                        val delAt = o.optString("deleted_at", "").trim()
+                        if (type.isEmpty() || uid.isEmpty() || delAt.isEmpty()) continue
+                        val key = type to uid
+                        val existingDel = tombstones[key]
+                        if (existingDel == null || compareIso(delAt, existingDel) > 0) {
+                            tombstones[key] = delAt
+                            recordTombstoneLocked(db, type, uid, delAt)
+                        }
+                    }
+                }
+
+                fun isKilledByTombstone(type: String, uid: String, updatedAt: String): Boolean {
+                    val delAt = tombstones[type to uid] ?: return false
+                    return compareIso(delAt, updatedAt) >= 0
+                }
+
+                // 2. Clients
+                remoteRoot.optJSONArray("clients")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val name = o.optString("name", "").trim()
+                        if (name.isEmpty()) continue
+                        val uid = o.optString("sync_uid", "").trim()
+                            .ifBlank { CrmDatabaseHelper.deterministicSyncUid("client:${name.lowercase()}") }
+                        val remoteUpdated = o.optString("updated_at", "").trim()
+                        if (isKilledByTombstone("client", uid, remoteUpdated)) continue
+
+                        val local = findClientBySyncUidLocked(db, uid) ?: findClientByNameLocked(db, name)
+                        if (local != null && compareIso(local.updatedAt, remoteUpdated) >= 0) continue
+
+                        val cv = ContentValues().apply {
+                            put("sync_uid", uid)
+                            put("name", name)
+                            put("phone", o.optString("phone", "").trim())
+                            put("address", o.optString("address", "").trim())
+                            put("created", o.optString("created", "").trim().ifBlank { local?.created ?: todayIso() })
+                            put("notes", o.optString("notes", "").trim())
+                            put("updated_at", remoteUpdated.ifBlank { nowIso() })
+                        }
+                        if (local != null) {
+                            db.update("clients", cv, "id = ?", arrayOf(local.id.toString()))
+                        } else {
+                            db.insertOrThrow("clients", null, cv)
+                        }
+                        upserted++
+                    }
+                }
+
+                // 3. Objects
+                remoteRoot.optJSONArray("objects")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val name = o.optString("name", "").trim()
+                        if (name.isEmpty()) continue
+                        val uid = o.optString("sync_uid", "").trim()
+                            .ifBlank { CrmDatabaseHelper.deterministicSyncUid("object:${name.lowercase()}") }
+                        val remoteUpdated = o.optString("updated_at", "").trim()
+                        if (isKilledByTombstone("object", uid, remoteUpdated)) continue
+
+                        val local = findObjectBySyncUidLocked(db, uid) ?: findObjectByNameLocked(db, name)
+                        if (local != null && compareIso(local.updatedAt, remoteUpdated) >= 0) continue
+
+                        val clientUid = o.optString("client_sync_uid", "").trim()
+                        val ownerNameRaw = o.optString("owner", o.optString("owner_name", "")).trim()
+                        val resolvedClient = (if (clientUid.isNotEmpty()) findClientBySyncUidLocked(db, clientUid) else null)
+                            ?: findClientByNameLocked(db, ownerNameRaw)
+
+                        val cv = ContentValues().apply {
+                            put("sync_uid", uid)
+                            put("name", name)
+                            if (resolvedClient != null) put("client_id", resolvedClient.id) else putNull("client_id")
+                            put("owner_name", resolvedClient?.name ?: ownerNameRaw)
+                            put("address", o.optString("address", "").trim())
+                            put("created", o.optString("created", "").trim().ifBlank { local?.created ?: todayIso() })
+                            put("contact_1_name", o.optString("contact_1_name", "").trim())
+                            put("contact_1_phone", o.optString("contact_1_phone", "").trim())
+                            put("contact_2_name", o.optString("contact_2_name", "").trim())
+                            put("contact_2_phone", o.optString("contact_2_phone", "").trim())
+                            put("contact_3_name", o.optString("contact_3_name", "").trim())
+                            put("contact_3_phone", o.optString("contact_3_phone", "").trim())
+                            put("roof_system", o.optString("roof_system", "").trim())
+                            put("roof_condition", o.optString("roof_condition", "").trim())
+                            put("access_description", o.optString("access_description", "").trim())
+                            put("access_code", o.optString("access_code", "").trim())
+                            put("roof_access", o.optString("roof_access", "").trim())
+                            put("last_visit", o.optString("last_visit", "").trim())
+                            put("notes", o.optString("notes", "").trim())
+                            put("updated_at", remoteUpdated.ifBlank { nowIso() })
+                        }
+                        if (local != null) {
+                            db.update("objects", cv, "id = ?", arrayOf(local.id.toString()))
+                        } else {
+                            db.insertOrThrow("objects", null, cv)
+                        }
+                        upserted++
+                    }
+                }
+
+                // 4. Reports
+                remoteRoot.optJSONArray("reports")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val uid = o.optString("sync_uid", "").trim()
+                        if (uid.isEmpty()) continue
+                        val remoteUpdated = o.optString("updated_at", "").trim()
+                        if (isKilledByTombstone("report", uid, remoteUpdated)) continue
+
+                        val local = findReportBySyncUidLocked(db, uid)
+                        if (local != null && compareIso(local.updatedAt, remoteUpdated) >= 0) continue
+
+                        val objUid = o.optString("object_sync_uid", "").trim()
+                        val objNameRaw = o.optString("object", o.optString("object_name", "")).trim()
+                        val resolvedObj = (if (objUid.isNotEmpty()) findObjectBySyncUidLocked(db, objUid) else null)
+                            ?: findObjectByNameLocked(db, objNameRaw)
+
+                        val clientUid = o.optString("client_sync_uid", "").trim()
+                        val clientNameRaw = o.optString("client", o.optString("client_name", "")).trim()
+                        val resolvedClient = (if (clientUid.isNotEmpty()) findClientBySyncUidLocked(db, clientUid) else null)
+                            ?: findClientByNameLocked(db, clientNameRaw)
+
+                        val cv = ContentValues().apply {
+                            put("sync_uid", uid)
+                            put("title", o.optString("title", "").trim())
+                            if (resolvedObj != null) put("object_id", resolvedObj.id) else putNull("object_id")
+                            put("object_name", resolvedObj?.name ?: objNameRaw)
+                            if (resolvedClient != null) put("client_id", resolvedClient.id) else putNull("client_id")
+                            put("client_name", resolvedClient?.name ?: clientNameRaw)
+                            put("date", o.optString("date", "").trim())
+                            put("kind", o.optString("kind", "").trim())
+                            put("ref", o.optString("ref", "").trim())
+                            put("tenant", o.optString("tenant", "").trim())
+                            put("unit", o.optString("unit", "").trim())
+                            put("status", o.optString("status", "").trim())
+                            put("body", o.optString("body", "").trim())
+                            put("updated_at", remoteUpdated.ifBlank { nowIso() })
+                        }
+                        if (local != null) {
+                            db.update("reports", cv, "id = ?", arrayOf(local.id.toString()))
+                        } else {
+                            db.insertOrThrow("reports", null, cv)
+                        }
+                        upserted++
+                    }
+                }
+
+                // 5. Tenants
+                remoteRoot.optJSONArray("tenants")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val uid = o.optString("sync_uid", "").trim()
+                        if (uid.isEmpty()) continue
+                        val remoteUpdated = o.optString("updated_at", "").trim()
+                        if (isKilledByTombstone("tenant", uid, remoteUpdated)) continue
+
+                        val local = findTenantBySyncUidLocked(db, uid)
+                        if (local != null && compareIso(local.updatedAt, remoteUpdated) >= 0) continue
+
+                        val objUid = o.optString("object_sync_uid", "").trim()
+                        val buildingRaw = o.optString("building", o.optString("building_name", "")).trim()
+                        val resolvedObj = (if (objUid.isNotEmpty()) findObjectBySyncUidLocked(db, objUid) else null)
+                            ?: findObjectByNameLocked(db, buildingRaw)
+
+                        val clientUid = o.optString("client_sync_uid", "").trim()
+                        val clientNameRaw = o.optString("client", o.optString("client_name", "")).trim()
+                        val resolvedClient = (if (clientUid.isNotEmpty()) findClientBySyncUidLocked(db, clientUid) else null)
+                            ?: findClientByNameLocked(db, clientNameRaw)
+
+                        val cv = ContentValues().apply {
+                            put("sync_uid", uid)
+                            put("name", o.optString("name", "").trim())
+                            if (resolvedObj != null) put("object_id", resolvedObj.id) else putNull("object_id")
+                            put("building_name", resolvedObj?.name ?: buildingRaw)
+                            if (resolvedClient != null) put("client_id", resolvedClient.id) else putNull("client_id")
+                            put("client_name", resolvedClient?.name ?: clientNameRaw)
+                            put("unit", o.optString("unit", "").trim())
+                            put("contact_name", o.optString("contact_name", "").trim())
+                            put("contact_phone", o.optString("contact_phone", "").trim())
+                            put("contact_email", o.optString("contact_email", "").trim())
+                            put("notes", o.optString("notes", "").trim())
+                            put("created", o.optString("created", "").trim().ifBlank { todayIso() })
+                            put("updated_at", remoteUpdated.ifBlank { nowIso() })
+                        }
+                        if (local != null) {
+                            db.update("tenants", cv, "id = ?", arrayOf(local.id.toString()))
+                        } else {
+                            db.insertOrThrow("tenants", null, cv)
+                        }
+                        upserted++
+                    }
+                }
+
+                // 6. Contractors
+                remoteRoot.optJSONArray("contractors")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val uid = o.optString("sync_uid", "").trim()
+                        val company = o.optString("company", "").trim()
+                        if (uid.isEmpty() || company.isEmpty()) continue
+                        val remoteUpdated = o.optString("updated_at", "").trim()
+                        if (isKilledByTombstone("contractor", uid, remoteUpdated)) continue
+
+                        val local = findContractorBySyncUidLocked(db, uid)
+                        if (local != null && compareIso(local.updatedAt, remoteUpdated) >= 0) continue
+
+                        val objUid = o.optString("object_sync_uid", "").trim()
+                        val buildingRaw = o.optString("building", o.optString("building_name", "")).trim()
+                        val resolvedObj = (if (objUid.isNotEmpty()) findObjectBySyncUidLocked(db, objUid) else null)
+                            ?: findObjectByNameLocked(db, buildingRaw)
+
+                        val cv = ContentValues().apply {
+                            put("sync_uid", uid)
+                            put("company", company)
+                            put("role", o.optString("role", "").trim())
+                            if (resolvedObj != null) put("object_id", resolvedObj.id) else putNull("object_id")
+                            put("building_name", resolvedObj?.name ?: buildingRaw)
+                            put("phone", o.optString("phone", "").trim())
+                            put("email", o.optString("email", "").trim())
+                            put("notes", o.optString("notes", "").trim())
+                            put("updated_at", remoteUpdated.ifBlank { nowIso() })
+                        }
+                        if (local != null) {
+                            db.update("contractors", cv, "id = ?", arrayOf(local.id.toString()))
+                        } else {
+                            db.insertOrThrow("contractors", null, cv)
+                        }
+                        upserted++
+                    }
+                }
+
+                // 7. Work plans
+                remoteRoot.optJSONArray("work_plans")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val uid = o.optString("sync_uid", "").trim()
+                        if (uid.isEmpty()) continue
+                        val remoteUpdated = o.optString("updated_at", "").trim()
+                        if (isKilledByTombstone("work_plan", uid, remoteUpdated)) continue
+
+                        val local = findWorkPlanBySyncUidLocked(db, uid)
+                        if (local != null && compareIso(local.updatedAt, remoteUpdated) >= 0) continue
+
+                        val objUid = o.optString("object_sync_uid", "").trim()
+                        val objNameRaw = o.optString("object", o.optString("object_name", "")).trim()
+                        val resolvedObj = (if (objUid.isNotEmpty()) findObjectBySyncUidLocked(db, objUid) else null)
+                            ?: findObjectByNameLocked(db, objNameRaw)
+
+                        val cv = ContentValues().apply {
+                            put("sync_uid", uid)
+                            put("title", o.optString("title", "").trim())
+                            if (resolvedObj != null) put("object_id", resolvedObj.id) else putNull("object_id")
+                            put("object_name", resolvedObj?.name ?: objNameRaw)
+                            put("work_order", o.optString("work_order", "").trim())
+                            put("body", o.optString("body", "").trim())
+                            put("updated_at", remoteUpdated.ifBlank { nowIso() })
+                        }
+                        if (local != null) {
+                            db.update("work_plans", cv, "id = ?", arrayOf(local.id.toString()))
+                        } else {
+                            db.insertOrThrow("work_plans", null, cv)
+                        }
+                        upserted++
+                    }
+                }
+
+                // 8. Attachments
+                remoteRoot.optJSONArray("attachments")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val relPath = o.optString("relative_path", "").trim().trimStart('/')
+                        val fileName = o.optString("file_name", "").trim()
+                        if (relPath.isEmpty() || fileName.isEmpty()) continue
+                        val uid = o.optString("sync_uid", "").trim()
+                            .ifBlank { CrmDatabaseHelper.deterministicSyncUid("attachment:${relPath.lowercase()}") }
+                        val remoteCreated = o.optString("created_at", "").trim()
+                        if (isKilledByTombstone("attachment", uid, remoteCreated)) continue
+
+                        val local = findAttachmentBySyncUidLocked(db, uid)
+                            ?: findAttachmentByPathLocked(db, relPath)
+                        if (local != null && compareIso(local.createdAt, remoteCreated) >= 0) continue
+
+                        val objUid = o.optString("object_sync_uid", "").trim()
+                        val objNameRaw = o.optString("object", o.optString("object_name", "")).trim()
+                        val resolvedObj = (if (objUid.isNotEmpty()) findObjectBySyncUidLocked(db, objUid) else null)
+                            ?: findObjectByNameLocked(db, objNameRaw)
+
+                        val repUid = o.optString("report_sync_uid", "").trim()
+                        val resolvedRep = if (repUid.isNotEmpty()) findReportBySyncUidLocked(db, repUid) else null
+
+                        val cv = ContentValues().apply {
+                            put("sync_uid", uid)
+                            if (resolvedObj != null) put("object_id", resolvedObj.id) else putNull("object_id")
+                            put("object_name", resolvedObj?.name ?: objNameRaw)
+                            if (resolvedRep != null) put("report_id", resolvedRep.id) else putNull("report_id")
+                            put("file_name", fileName)
+                            put("relative_path", relPath)
+                            put("mime_type", o.optString("mime_type", "").trim())
+                            put("size_bytes", o.optLong("size_bytes", 0L))
+                            put("notes", o.optString("notes", "").trim())
+                            put("created_at", remoteCreated.ifBlank { nowIso() })
+                        }
+                        if (local != null) {
+                            db.update("attachments", cv, "id = ?", arrayOf(local.id.toString()))
+                        } else {
+                            db.insertOrThrow("attachments", null, cv)
+                        }
+                        upserted++
+                    }
+                }
+
+                // 9. Apply tombstones to local rows (delete if tombstone is newer than row)
+                for ((key, delAt) in tombstones) {
+                    val (type, uid) = key
+                    when (type) {
+                        "client" -> findClientBySyncUidLocked(db, uid)?.let { row ->
+                            if (compareIso(delAt, row.updatedAt) > 0) {
+                                db.delete("clients", "id = ?", arrayOf(row.id.toString()))
+                                deleted++
+                            }
+                        }
+                        "object" -> findObjectBySyncUidLocked(db, uid)?.let { row ->
+                            if (compareIso(delAt, row.updatedAt) > 0) {
+                                db.delete("objects", "id = ?", arrayOf(row.id.toString()))
+                                deleted++
+                            }
+                        }
+                        "report" -> findReportBySyncUidLocked(db, uid)?.let { row ->
+                            if (compareIso(delAt, row.updatedAt) > 0) {
+                                db.delete("reports", "id = ?", arrayOf(row.id.toString()))
+                                deleted++
+                            }
+                        }
+                        "tenant" -> findTenantBySyncUidLocked(db, uid)?.let { row ->
+                            if (compareIso(delAt, row.updatedAt) > 0) {
+                                db.delete("tenants", "id = ?", arrayOf(row.id.toString()))
+                                deleted++
+                            }
+                        }
+                        "contractor" -> findContractorBySyncUidLocked(db, uid)?.let { row ->
+                            if (compareIso(delAt, row.updatedAt) > 0) {
+                                db.delete("contractors", "id = ?", arrayOf(row.id.toString()))
+                                deleted++
+                            }
+                        }
+                        "work_plan" -> findWorkPlanBySyncUidLocked(db, uid)?.let { row ->
+                            if (compareIso(delAt, row.updatedAt) > 0) {
+                                db.delete("work_plans", "id = ?", arrayOf(row.id.toString()))
+                                deleted++
+                            }
+                        }
+                        "attachment" -> findAttachmentBySyncUidLocked(db, uid)?.let { row ->
+                            if (compareIso(delAt, row.createdAt) > 0) {
+                                db.delete("attachments", "id = ?", arrayOf(row.id.toString()))
+                                filesToDelete += resolveAttachmentFile(row)
+                                deleted++
+                            }
+                        }
+                    }
+                }
+
+                if (upserted > 0 || deleted > 0) {
+                    db.delete("crm_fts", null, null)
+                    db.rawQuery("SELECT * FROM clients", null).use { readClients(it) }.forEach { indexClientLocked(db, it) }
+                    db.rawQuery("SELECT * FROM objects", null).use { readObjects(it) }.forEach { indexObjectLocked(db, it) }
+                    db.rawQuery("SELECT * FROM reports", null).use { readReports(it) }.forEach { indexReportLocked(db, it) }
+                    db.rawQuery("SELECT * FROM tenants", null).use { readTenants(it) }.forEach { indexTenantLocked(db, it) }
+                    db.rawQuery("SELECT * FROM contractors", null).use { readContractors(it) }.forEach { indexContractorLocked(db, it) }
+                    db.rawQuery("SELECT * FROM work_plans", null).use { readWorkPlans(it) }.forEach { indexWorkPlanLocked(db, it) }
+                }
+
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+
+            filesToDelete.forEach { runCatching { it.delete() } }
+            if (upserted > 0 || deleted > 0) {
+                bumpVersion(isLocalMutation = false)
+            }
+            SyncMergeStats(upserted = upserted, deleted = deleted)
+        }
+    }
+
+    private fun readTombstonesLocked(db: SQLiteDatabase): List<SyncTombstone> {
+        val out = ArrayList<SyncTombstone>()
+        db.rawQuery("SELECT entity_type, sync_uid, deleted_at FROM sync_tombstones", null).use { c ->
+            while (c.moveToNext()) {
+                out += SyncTombstone(
+                    entityType = c.getString(0).orEmpty(),
+                    syncUid = c.getString(1).orEmpty(),
+                    deletedAt = c.getString(2).orEmpty(),
+                )
+            }
+        }
+        return out
+    }
+
+    private fun findClientBySyncUidLocked(db: SQLiteDatabase, uid: String): CrmClient? =
+        db.rawQuery("SELECT * FROM clients WHERE sync_uid = ? LIMIT 1", arrayOf(uid))
+            .use { if (it.moveToFirst()) readClient(it) else null }
+
+    private fun findObjectBySyncUidLocked(db: SQLiteDatabase, uid: String): CrmObject? =
+        db.rawQuery("SELECT * FROM objects WHERE sync_uid = ? LIMIT 1", arrayOf(uid))
+            .use { if (it.moveToFirst()) readObject(it) else null }
+
+    private fun findReportBySyncUidLocked(db: SQLiteDatabase, uid: String): CrmReport? =
+        db.rawQuery("SELECT * FROM reports WHERE sync_uid = ? LIMIT 1", arrayOf(uid))
+            .use { if (it.moveToFirst()) readReport(it) else null }
+
+    private fun findTenantBySyncUidLocked(db: SQLiteDatabase, uid: String): CrmTenant? =
+        db.rawQuery("SELECT * FROM tenants WHERE sync_uid = ? LIMIT 1", arrayOf(uid))
+            .use { if (it.moveToFirst()) readTenant(it) else null }
+
+    private fun findContractorBySyncUidLocked(db: SQLiteDatabase, uid: String): CrmContractor? =
+        db.rawQuery("SELECT * FROM contractors WHERE sync_uid = ? LIMIT 1", arrayOf(uid))
+            .use { if (it.moveToFirst()) readContractor(it) else null }
+
+    private fun findWorkPlanBySyncUidLocked(db: SQLiteDatabase, uid: String): CrmWorkPlan? =
+        db.rawQuery("SELECT * FROM work_plans WHERE sync_uid = ? LIMIT 1", arrayOf(uid))
+            .use { if (it.moveToFirst()) readWorkPlan(it) else null }
+
+    private fun findAttachmentBySyncUidLocked(db: SQLiteDatabase, uid: String): CrmAttachment? =
+        db.rawQuery("SELECT * FROM attachments WHERE sync_uid = ? LIMIT 1", arrayOf(uid))
+            .use { if (it.moveToFirst()) readAttachment(it) else null }
+
+    private fun findAttachmentByPathLocked(db: SQLiteDatabase, relPath: String): CrmAttachment? =
+        db.rawQuery("SELECT * FROM attachments WHERE relative_path = ? COLLATE NOCASE LIMIT 1", arrayOf(relPath))
+            .use { if (it.moveToFirst()) readAttachment(it) else null }
+
+    private fun compareIso(a: String, b: String): Int {
+        val ta = parseIsoMillis(a)
+        val tb = parseIsoMillis(b)
+        if (ta != null && tb != null) return ta.compareTo(tb)
+        return a.compareTo(b)
+    }
+
+    private fun parseIsoMillis(ts: String): Long? {
+        val t = ts.trim()
+        if (t.isEmpty()) return null
+        return runCatching { Instant.parse(t).toEpochMilli() }.getOrNull()
+            ?: runCatching {
+                LocalDateTime.parse(t).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            }.getOrNull()
     }
 }

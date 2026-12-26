@@ -2,6 +2,7 @@ package io.github.agaruppa.miniscrm.db
 
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import io.github.agaruppa.miniscrm.data.AttachmentExporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -22,11 +23,14 @@ class CrmBackupManager(private val repo: CrmRepository) {
 
     suspend fun exportBackup(backupRootDirPath: String): BackupSummary = withContext(Dispatchers.IO) {
         val rootDir = File(backupRootDirPath).apply { mkdirs() }
+        AttachmentExporter.ensureNoMedia(rootDir)
         val stamp = DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmmss")
             .withZone(ZoneId.systemDefault())
             .format(Instant.now())
         val snapshotDir = File(rootDir, "backup-$stamp").apply { mkdirs() }
         val latestDir = File(rootDir, "latest").apply { mkdirs() }
+        AttachmentExporter.ensureNoMedia(snapshotDir)
+        AttachmentExporter.ensureNoMedia(latestDir)
 
         val payload = buildFullExportJson()
         val jsonText = payload.toString(2)
@@ -315,7 +319,7 @@ class CrmBackupManager(private val repo: CrmRepository) {
         if (!srcDir.isDirectory) return 0
         var count = 0
         srcDir.walkTopDown().forEach { f ->
-            if (f.isFile) {
+            if (f.isFile && f.name != AttachmentExporter.NOMEDIA_FILE) {
                 val rel = f.relativeTo(srcDir).path
                 val target = File(dstDir, rel)
                 target.parentFile?.mkdirs()
@@ -323,6 +327,7 @@ class CrmBackupManager(private val repo: CrmRepository) {
                 count++
             }
         }
+        AttachmentExporter.ensureNoMedia(dstDir)
         return count
     }
 

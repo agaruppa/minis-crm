@@ -58,6 +58,7 @@ class CrmMcpService : Service() {
             repo = app.repository,
             backupManager = app.backupManager,
             boardClient = app.boardClient,
+            driveSyncRunner = { app.runDriveSync() },
         )
         val srv = CrmMcpServer(
             port = port,
