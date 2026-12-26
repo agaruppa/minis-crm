@@ -1,0 +1,203 @@
+package io.github.agaruppa.miniscrm.data
+
+import android.content.Context
+import android.os.Environment
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import io.github.agaruppa.miniscrm.theme.MinisPalette
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import java.io.File
+import java.security.SecureRandom
+
+private val Context.crmDataStore by preferencesDataStore(name = "minis_crm_settings")
+
+data class CrmConfig(
+    val backupDir: String,
+    val updatesDir: String,
+    val themeMode: String = "launcher",
+    val cachedLauncherPalette: String = "",
+    val fontScale: Float = 1.0f,
+    val mcpEnabled: Boolean = false,
+    val mcpPort: Int = DEFAULT_MCP_PORT,
+    val mcpBindMode: String = BIND_ALL, // "all" (0.0.0.0: localhost + Tailscale/LAN) | "localhost" (127.0.0.1)
+    val mcpAllowWrite: Boolean = true,
+    val mcpToken: String = "",
+    val lastBackupAt: String = "",
+    val recentQueries: List<String> = emptyList(),
+    val boardUrl: String = "",
+    val boardTruck: String = "",
+    val boardNotifyEnabled: Boolean = false,
+    val boardNotifyHour: Int = 6,
+    val boardNotifyMinute: Int = 30,
+) {
+    val bindHost: String
+        get() = if (mcpBindMode == BIND_LOCALHOST) "127.0.0.1" else "0.0.0.0"
+
+    companion object {
+        const val DEFAULT_MCP_PORT = 8797
+        const val BIND_ALL = "all"
+        const val BIND_LOCALHOST = "localhost"
+    }
+}
+
+class CrmSettingsStore(private val context: Context) {
+
+    private object Keys {
+        val BACKUP_DIR = stringPreferencesKey("backup_dir")
+        val UPDATES_DIR = stringPreferencesKey("updates_dir")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val LAUNCHER_PALETTE = stringPreferencesKey("launcher_palette")
+        val FONT_SCALE = floatPreferencesKey("font_scale")
+        val MCP_ENABLED = booleanPreferencesKey("mcp_enabled")
+        val MCP_PORT = intPreferencesKey("mcp_port")
+        val MCP_BIND_MODE = stringPreferencesKey("mcp_bind_mode")
+        val MCP_ALLOW_WRITE = booleanPreferencesKey("mcp_allow_write")
+        val MCP_TOKEN = stringPreferencesKey("mcp_token")
+        val LAST_BACKUP_AT = stringPreferencesKey("last_backup_at")
+        val RECENT_QUERIES = stringPreferencesKey("recent_queries")
+        val BOARD_URL = stringPreferencesKey("board_url")
+        val BOARD_TRUCK = stringPreferencesKey("board_truck")
+        val BOARD_NOTIFY_ENABLED = booleanPreferencesKey("board_notify_enabled")
+        val BOARD_NOTIFY_HOUR = intPreferencesKey("board_notify_hour")
+        val BOARD_NOTIFY_MINUTE = intPreferencesKey("board_notify_minute")
+    }
+
+    val defaultBackupDir: String by lazy {
+        File(Environment.getExternalStorageDirectory(), "Minis/crm-backups").absolutePath
+    }
+
+    val defaultUpdatesDir: String by lazy {
+        File(Environment.getExternalStorageDirectory(), "Minis/updates").absolutePath
+    }
+
+    val config: Flow<CrmConfig> = context.crmDataStore.data.map { p -> toConfig(p) }
+
+    private fun toConfig(p: Preferences): CrmConfig = CrmConfig(
+        backupDir = p[Keys.BACKUP_DIR]?.takeIf { it.isNotBlank() } ?: defaultBackupDir,
+        updatesDir = p[Keys.UPDATES_DIR]?.takeIf { it.isNotBlank() } ?: defaultUpdatesDir,
+        themeMode = p[Keys.THEME_MODE] ?: "launcher",
+        cachedLauncherPalette = p[Keys.LAUNCHER_PALETTE] ?: "",
+        fontScale = (p[Keys.FONT_SCALE] ?: 1.0f).coerceIn(0.8f, 1.5f),
+        mcpEnabled = p[Keys.MCP_ENABLED] ?: false,
+        mcpPort = (p[Keys.MCP_PORT] ?: CrmConfig.DEFAULT_MCP_PORT).coerceIn(1024, 65535),
+        mcpBindMode = p[Keys.MCP_BIND_MODE]?.takeIf {
+            it == CrmConfig.BIND_ALL || it == CrmConfig.BIND_LOCALHOST
+        } ?: CrmConfig.BIND_ALL,
+        mcpAllowWrite = p[Keys.MCP_ALLOW_WRITE] ?: true,
+        mcpToken = p[Keys.MCP_TOKEN] ?: "",
+        lastBackupAt = p[Keys.LAST_BACKUP_AT] ?: "",
+        recentQueries = p[Keys.RECENT_QUERIES]
+            ?.split("\n")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList(),
+        boardUrl = p[Keys.BOARD_URL] ?: "",
+        boardTruck = p[Keys.BOARD_TRUCK] ?: "",
+        boardNotifyEnabled = p[Keys.BOARD_NOTIFY_ENABLED] ?: false,
+        boardNotifyHour = (p[Keys.BOARD_NOTIFY_HOUR] ?: 6).coerceIn(0, 23),
+        boardNotifyMinute = (p[Keys.BOARD_NOTIFY_MINUTE] ?: 30).coerceIn(0, 59),
+    )
+
+    suspend fun setBackupDir(path: String) {
+        context.crmDataStore.edit { it[Keys.BACKUP_DIR] = path.trim() }
+    }
+
+    suspend fun setUpdatesDir(path: String) {
+        context.crmDataStore.edit { it[Keys.UPDATES_DIR] = path.trim() }
+    }
+
+    suspend fun setThemeMode(mode: String) {
+        context.crmDataStore.edit { it[Keys.THEME_MODE] = mode }
+    }
+
+    suspend fun saveLauncherPalette(palette: MinisPalette) {
+        context.crmDataStore.edit { it[Keys.LAUNCHER_PALETTE] = palette.encode() }
+    }
+
+    suspend fun setFontScale(scale: Float) {
+        context.crmDataStore.edit { it[Keys.FONT_SCALE] = scale.coerceIn(0.8f, 1.5f) }
+    }
+
+    suspend fun setMcpEnabled(enabled: Boolean) {
+        context.crmDataStore.edit { it[Keys.MCP_ENABLED] = enabled }
+    }
+
+    suspend fun setMcpPort(port: Int) {
+        context.crmDataStore.edit { it[Keys.MCP_PORT] = port.coerceIn(1024, 65535) }
+    }
+
+    suspend fun setMcpBindMode(mode: String) {
+        val valid = if (mode == CrmConfig.BIND_LOCALHOST) CrmConfig.BIND_LOCALHOST else CrmConfig.BIND_ALL
+        context.crmDataStore.edit { it[Keys.MCP_BIND_MODE] = valid }
+    }
+
+    suspend fun setMcpAllowWrite(allow: Boolean) {
+        context.crmDataStore.edit { it[Keys.MCP_ALLOW_WRITE] = allow }
+    }
+
+    suspend fun setLastBackupAt(timestamp: String) {
+        context.crmDataStore.edit { it[Keys.LAST_BACKUP_AT] = timestamp }
+    }
+
+    suspend fun ensureMcpToken(): String {
+        var result = ""
+        context.crmDataStore.edit { prefs ->
+            val existing = prefs[Keys.MCP_TOKEN].orEmpty()
+            result = if (existing.length >= 16) existing else generateToken()
+            prefs[Keys.MCP_TOKEN] = result
+        }
+        return result
+    }
+
+    suspend fun regenerateMcpToken(): String {
+        val fresh = generateToken()
+        context.crmDataStore.edit { it[Keys.MCP_TOKEN] = fresh }
+        return fresh
+    }
+
+    private fun generateToken(): String {
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    suspend fun pushRecentQuery(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        context.crmDataStore.edit { prefs ->
+            val current = prefs[Keys.RECENT_QUERIES]
+                ?.split("\n")
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() && !it.equals(q, ignoreCase = true) }
+                ?: emptyList()
+            val updated = (listOf(q) + current).take(12)
+            prefs[Keys.RECENT_QUERIES] = updated.joinToString("\n")
+        }
+    }
+
+    suspend fun clearRecentQueries() {
+        context.crmDataStore.edit { it.remove(Keys.RECENT_QUERIES) }
+    }
+
+    suspend fun setBoardUrl(url: String) {
+        context.crmDataStore.edit { it[Keys.BOARD_URL] = url.trim() }
+    }
+
+    suspend fun setBoardTruck(truck: String) {
+        context.crmDataStore.edit { it[Keys.BOARD_TRUCK] = truck.trim() }
+    }
+
+    suspend fun setBoardNotify(enabled: Boolean, hour: Int, minute: Int) {
+        context.crmDataStore.edit {
+            it[Keys.BOARD_NOTIFY_ENABLED] = enabled
+            it[Keys.BOARD_NOTIFY_HOUR] = hour.coerceIn(0, 23)
+            it[Keys.BOARD_NOTIFY_MINUTE] = minute.coerceIn(0, 59)
+        }
+    }
+}

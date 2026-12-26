@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Minis CRM</string>
+    <string name="widget_name">Поиск Minis CRM</string>
+    <string name="widget_desc">Однострочный поиск по клиентам, объектам и отчётам</string>
+    <string name="widget_hint">Поиск в Minis CRM…</string>
+</resources>

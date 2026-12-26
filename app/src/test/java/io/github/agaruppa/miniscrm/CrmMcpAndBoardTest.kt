@@ -1,0 +1,121 @@
+package io.github.agaruppa.miniscrm
+
+import androidx.test.core.app.ApplicationProvider
+import io.github.agaruppa.miniscrm.board.DispatchBoardParser
+import io.github.agaruppa.miniscrm.data.CrmSettingsStore
+import io.github.agaruppa.miniscrm.db.CrmBackupManager
+import io.github.agaruppa.miniscrm.db.CrmDatabaseHelper
+import io.github.agaruppa.miniscrm.db.CrmRepository
+import io.github.agaruppa.miniscrm.mcp.CrmMcpHandler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = android.app.Application::class)
+class CrmMcpAndBoardTest {
+
+    @Test
+    fun mcpFullReadWriteLifecycle() = runBlocking(Dispatchers.IO) {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val settings = CrmSettingsStore(ctx)
+        val repo = CrmRepository(ctx, CrmDatabaseHelper(ctx, "test_mcp_${System.nanoTime()}.sqlite"))
+        val handler = CrmMcpHandler(ctx, settings, repo, CrmBackupManager(repo))
+
+        // tools/list
+        val listResp = JSONObject(handler.handleJsonRpc("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""))
+        val tools = listResp.getJSONObject("result").getJSONArray("tools")
+        assertTrue(tools.length() >= 18)
+
+        // upsert client + object + report
+        val clientResp = callTool(handler, "crm_upsert_client", JSONObject().put("name", "Transit Corp").put("phone", "555-0199"))
+        assertTrue(clientResp.getBoolean("saved"))
+
+        val objResp = callTool(
+            handler,
+            "crm_upsert_object",
+            JSONObject()
+                .put("name", "Central Station")
+                .put("owner", "Transit Corp")
+                .put("address", "79 Station St, Example City")
+                .put("access_code", "4411"),
+        )
+        assertTrue(objResp.getBoolean("saved"))
+
+        val repResp = callTool(
+            handler,
+            "crm_upsert_report",
+            JSONObject()
+                .put("object", "Central Station")
+                .put("date", "2026-12-26")
+                .put("kind", "repair")
+                .put("ref", "26-1501")
+                .put("body", "Patched EPDM seam near canopy."),
+        )
+        assertTrue(repResp.getBoolean("saved"))
+
+        // get_object returns everything in 1 call
+        val detail = callTool(handler, "crm_get_object", JSONObject().put("name", "Central Station"))
+        assertEquals("4411", detail.getJSONObject("object").getString("access_code"))
+        assertEquals("Transit Corp", detail.getJSONObject("client").getString("name"))
+        assertEquals(1, detail.getJSONArray("reports").length())
+
+        // search works
+        val search = callTool(handler, "crm_search", JSONObject().put("query", "EPDM seam"))
+        assertEquals(1, search.getInt("count"))
+    }
+
+    private suspend fun callTool(handler: CrmMcpHandler, name: String, args: JSONObject): JSONObject {
+        val req = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 42)
+            .put("method", "tools/call")
+            .put("params", JSONObject().put("name", name).put("arguments", args))
+        val resp = JSONObject(handler.handleJsonRpc(req.toString()))
+        val result = resp.getJSONObject("result")
+        assertFalse("Tool $name returned error: $result", result.getBoolean("isError"))
+        val text = result.getJSONArray("content").getJSONObject(0).getString("text")
+        return JSONObject(text)
+    }
+
+    @Test
+    fun googleSheetsBoardParserExtractsTruckAndJobs() {
+        val url = "https://docs.google.com/spreadsheets/d/EXAMPLE_SHEET_ID_12345/edit?usp=drivesdk"
+        assertEquals(
+            "https://docs.google.com/spreadsheets/d/EXAMPLE_SHEET_ID_12345/export?format=csv",
+            DispatchBoardParser.toCsvExportUrl(url),
+        )
+
+        val csv = """
+            :),,,DAILY DISPATCH BOARD,,,,,,,,,DATE:,"Tuesday, Dec 29, 2026",,
+            ,,,,,,,,,,,,,,,
+            CREW,Alpha Crew,Beta Crew,Gamma Crew,
+            TRUCK,201,202,203,
+            JOB 1,26-1434                    100 Main St Unit 10,Off,Off,
+            JOB 2,26-1422                    200 Oak Ave,,,
+            NAMES,Alex,Sam,Chris,
+            ,Pat,Jordan,Taylor,
+        """.trimIndent()
+
+        val snap = DispatchBoardParser.parseBoard(csv, targetTruck = "201")
+        assertEquals("Tuesday, Dec 29, 2026", snap.boardDate)
+        val my = snap.myAssignment
+        assertNotNull(my)
+        assertEquals("Alpha Crew", my!!.crewName)
+        assertEquals(listOf("Alex", "Pat"), my.members)
+        assertEquals(2, my.jobs.size)
+        assertEquals("26-1434", my.jobs[0].workOrder)
+        assertEquals("100 Main St Unit 10", my.jobs[0].siteText)
+        assertFalse(my.jobs[0].isOff)
+        assertEquals("26-1422", my.jobs[1].workOrder)
+        assertEquals("200 Oak Ave", my.jobs[1].siteText)
+    }
+}
