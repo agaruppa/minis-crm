@@ -1,53 +1,112 @@
 package io.github.agaruppa.miniscrm.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import io.github.agaruppa.miniscrm.BuildConfig
 import io.github.agaruppa.miniscrm.data.CrmConfig
 import io.github.agaruppa.miniscrm.mcp.CrmMcpServer
+import io.github.agaruppa.miniscrm.ui.settings.MinisBottomSheet
+import io.github.agaruppa.miniscrm.ui.settings.PickerOptionRow
+import io.github.agaruppa.miniscrm.ui.settings.SectionHeader
+import io.github.agaruppa.miniscrm.ui.settings.SettingsAction
+import io.github.agaruppa.miniscrm.ui.settings.SettingsCategoryRow
+import io.github.agaruppa.miniscrm.ui.settings.SettingsFooter
+import io.github.agaruppa.miniscrm.ui.settings.SettingsSliderRow
+import io.github.agaruppa.miniscrm.ui.settings.SettingsToggle
+import io.github.agaruppa.miniscrm.ui.settings.SettingsTopBar
 import io.github.agaruppa.miniscrm.update.FolderUpdateCandidate
 
-@OptIn(ExperimentalMaterial3Api::class)
+private enum class CrmSettingsCategory(
+    val title: String,
+    val subtitle: String,
+    val icon: ImageVector,
+) {
+    APPEARANCE(
+        title = "Оформление",
+        subtitle = "Тема оформления, масштаб шрифта",
+        icon = Icons.Filled.Palette,
+    ),
+    BOARD(
+        title = "Online Board",
+        subtitle = "Google Sheets, номер трака, утренние уведомления",
+        icon = Icons.Filled.Dashboard,
+    ),
+    MCP(
+        title = "MCP-сервер",
+        subtitle = "Доступ для ИИ, порт, режим сети и токен",
+        icon = Icons.Filled.Hub,
+    ),
+    BACKUP(
+        title = "База данных и бэкап",
+        subtitle = "Статистика, резервное копирование, импорт",
+        icon = Icons.Filled.Backup,
+    ),
+    UPDATES(
+        title = "Обновления",
+        subtitle = "Самообновление из папки, версия приложения",
+        icon = Icons.Filled.SystemUpdate,
+    ),
+}
+
+private val CRM_THEME_MODES = listOf(
+    "launcher" to "Как в Minis Launcher",
+    "system" to "Системная",
+    "light" to "Светлая",
+    "dark" to "Тёмная",
+)
+
+private fun crmThemeLabel(mode: String): String =
+    CRM_THEME_MODES.firstOrNull { it.first == mode }?.second ?: "Системная"
+
+private fun bindModeLabel(mode: String): String = when (mode) {
+    CrmConfig.BIND_LOCALHOST -> "Только 127.0.0.1"
+    else -> "Локально + Tailscale/LAN"
+}
+
 @Composable
 fun SettingsScreen(
     config: CrmConfig,
@@ -81,16 +140,23 @@ fun SettingsScreen(
     onInstallUpdate: (FolderUpdateCandidate) -> Unit,
     onCopyText: (String, String) -> Unit,
 ) {
-    var portInput by remember(config.mcpPort) { mutableStateOf(config.mcpPort.toString()) }
-    var boardUrlInput by remember(config.boardUrl) { mutableStateOf(config.boardUrl) }
-    var boardTruckInput by remember(config.boardTruck) { mutableStateOf(config.boardTruck) }
-    var notifyTimeInput by remember(config.boardNotifyHour, config.boardNotifyMinute) {
-        mutableStateOf("%02d:%02d".format(config.boardNotifyHour, config.boardNotifyMinute))
+    var selectedCategory by rememberSaveable { mutableStateOf<CrmSettingsCategory?>(null) }
+    BackHandler(enabled = selectedCategory != null) {
+        selectedCategory = null
     }
-    var backupDirInput by remember(config.backupDir) { mutableStateOf(config.backupDir) }
-    var importPathInput by remember { mutableStateOf("") }
-    var updatesDirInput by remember(config.updatesDir) { mutableStateOf(config.updatesDir) }
-    var showToken by remember { mutableStateOf(false) }
+
+    // Bottom sheets
+    var showThemeSheet by remember { mutableStateOf(false) }
+    var showBindModeSheet by remember { mutableStateOf(false) }
+    var showMcpPortSheet by remember { mutableStateOf(false) }
+    var showMcpTokenSheet by remember { mutableStateOf(false) }
+    var showBoardUrlSheet by remember { mutableStateOf(false) }
+    var showBoardTruckSheet by remember { mutableStateOf(false) }
+    var showNotifyTimeSheet by remember { mutableStateOf(false) }
+    var showBackupDirSheet by remember { mutableStateOf(false) }
+    var showImportFileSheet by remember { mutableStateOf(false) }
+    var showImportPathSheet by remember { mutableStateOf(false) }
+    var showUpdatesDirSheet by remember { mutableStateOf(false) }
 
     val reachableUrls = remember(mcpRunningPort, mcpRunningBindHost, config.mcpPort, config.bindHost) {
         CrmMcpServer.detectReachableUrls(
@@ -99,328 +165,647 @@ fun SettingsScreen(
         )
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Настройки Minis CRM") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад")
-                    }
-                },
-            )
-        },
-    ) { innerPadding ->
-        LazyColumn(
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 14.dp),
-            contentPadding = PaddingValues(top = 6.dp, bottom = 40.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .statusBarsPadding()
+                .navigationBarsPadding(),
         ) {
-            // 1. MCP Server
-            item {
-                SettingsCard("MCP-сервер для ИИ") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Включить MCP-сервер", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                            Text(
-                                if (mcpRunningPort != null) "Работает на ${mcpRunningBindHost ?: config.bindHost}:$mcpRunningPort"
-                                else "Выключен",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (mcpRunningPort != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(checked = config.mcpEnabled, onCheckedChange = onMcpEnabledChange)
+            SettingsTopBar(
+                title = selectedCategory?.title ?: "Настройки",
+                onBack = {
+                    if (selectedCategory != null) {
+                        selectedCategory = null
+                    } else {
+                        onBack()
                     }
+                },
+                modifier = Modifier.padding(start = 12.dp, end = 20.dp, top = 8.dp, bottom = 4.dp),
+            )
 
-                    if (mcpLastError != null) {
-                        Text(
-                            mcpLastError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                        if (mcpSuggestedPort != null) {
-                            OutlinedButton(onClick = { onMcpPortChange(mcpSuggestedPort) }) {
-                                Text("Переключиться на свободный порт $mcpSuggestedPort")
-                            }
-                        }
+            AnimatedContent(
+                targetState = selectedCategory,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                transitionSpec = {
+                    val enteringSubScreen = initialState == null && targetState != null
+                    val offsetSpec = tween<IntOffset>(durationMillis = 200)
+                    val fadeSpec = tween<Float>(durationMillis = 200)
+                    if (enteringSubScreen) {
+                        (slideInHorizontally(offsetSpec) { it / 4 } + fadeIn(fadeSpec)) togetherWith
+                            (slideOutHorizontally(offsetSpec) { -it / 4 } + fadeOut(fadeSpec))
+                    } else {
+                        (slideInHorizontally(offsetSpec) { -it / 4 } + fadeIn(fadeSpec)) togetherWith
+                            (slideOutHorizontally(offsetSpec) { it / 4 } + fadeOut(fadeSpec))
                     }
-
-                    // Bind mode
-                    Text("Доступ к серверу", style = MaterialTheme.typography.labelMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = config.mcpBindMode == CrmConfig.BIND_ALL,
-                            onClick = { onMcpBindModeChange(CrmConfig.BIND_ALL) },
-                            label = { Text("Локально + Tailscale/LAN") },
-                        )
-                        FilterChip(
-                            selected = config.mcpBindMode == CrmConfig.BIND_LOCALHOST,
-                            onClick = { onMcpBindModeChange(CrmConfig.BIND_LOCALHOST) },
-                            label = { Text("Только 127.0.0.1") },
-                        )
-                    }
-
-                    // Port + Free port finder
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = portInput,
-                            onValueChange = { portInput = it.filter(Char::isDigit).take(5) },
-                            label = { Text("Порт (1024–65535)") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedButton(onClick = {
-                            portInput.toIntOrNull()?.takeIf { it in 1024..65535 }?.let(onMcpPortChange)
-                        }) { Text("Применить") }
-                        IconButton(onClick = onPickFreeMcpPort) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Подобрать свободный порт")
-                        }
-                    }
-
-                    // Write access
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Полный доступ (чтение + запись)", style = MaterialTheme.typography.bodyMedium)
-                            Text("ИИ может создавать и обновлять клиентов, объекты, отчёты и бэкапы", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Switch(checked = config.mcpAllowWrite, onCheckedChange = onMcpAllowWriteChange)
-                    }
-
-                    // Token & endpoints
-                    val masked = if (showToken || config.mcpToken.length < 10) config.mcpToken else "${config.mcpToken.take(6)}••••${config.mcpToken.takeLast(4)}"
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Bearer-токен", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(masked.ifBlank { "(создастся при запуске)" }, style = MaterialTheme.typography.bodySmall)
-                        }
-                        Row {
-                            OutlinedButton(onClick = { showToken = !showToken }) { Text(if (showToken) "Скрыть" else "Показать") }
-                            Spacer(Modifier.width(4.dp))
-                            IconButton(onClick = { onCopyText("MCP-токен", config.mcpToken) }) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Копировать токен")
-                            }
-                        }
-                    }
-
-                    Text("Адреса подключения:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    reachableUrls.forEach { url ->
-                        Text(url, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
-                            val primaryUrl = reachableUrls.firstOrNull { it.contains("100.") } ?: reachableUrls.first()
-                            val snippet = """
-                                {
-                                  "mcpServers": {
-                                    "minis-crm": {
-                                      "serverUrl": "$primaryUrl",
-                                      "headers": {
-                                        "Authorization": "Bearer ${config.mcpToken}"
-                                      }
-                                    }
-                                  }
+                },
+                label = "crm_settings_category",
+            ) { category ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                ) {
+                    when (category) {
+                        null -> {
+                            CrmSettingsCategory.entries.forEach { cat ->
+                                val attention = when (cat) {
+                                    CrmSettingsCategory.MCP -> mcpLastError != null
+                                    CrmSettingsCategory.BACKUP -> !hasStorageAccess
+                                    CrmSettingsCategory.UPDATES -> ui.pendingUpdate != null
+                                    else -> false
                                 }
-                            """.trimIndent()
-                            onCopyText("MCP JSON-конфиг", snippet)
-                        }) { Text("Копировать конфиг") }
-
-                        OutlinedButton(onClick = onRegenerateMcpToken) { Text("Новый токен") }
-                    }
-                }
-            }
-
-            // 2. Online Dispatch Board
-            item {
-                SettingsCard("Online Board (Google Sheets)") {
-                    OutlinedTextField(
-                        value = boardUrlInput,
-                        onValueChange = { boardUrlInput = it },
-                        label = { Text("Ссылка на Google Sheets") },
-                        modifier = Modifier.fillMaxWidth(),
-                        maxLines = 3,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = boardTruckInput,
-                            onValueChange = { boardTruckInput = it },
-                            label = { Text("Номер трака") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(onClick = {
-                            onBoardUrlChange(boardUrlInput)
-                            onBoardTruckChange(boardTruckInput)
-                        }) { Text("Сохранить") }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Утреннее уведомление", style = MaterialTheme.typography.bodyMedium)
-                            Text("Проверяет доску и присылает объекты для трака ${config.boardTruck}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Switch(
-                            checked = config.boardNotifyEnabled,
-                            onCheckedChange = { enabled ->
-                                val (h, m) = parseTimeOrDefault(notifyTimeInput, config.boardNotifyHour, config.boardNotifyMinute)
-                                onBoardNotifyChange(enabled, h, m)
-                            },
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = notifyTimeInput,
-                            onValueChange = { notifyTimeInput = it },
-                            label = { Text("Время (HH:MM)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedButton(onClick = {
-                            val (h, m) = parseTimeOrDefault(notifyTimeInput, config.boardNotifyHour, config.boardNotifyMinute)
-                            onBoardNotifyChange(config.boardNotifyEnabled, h, m)
-                        }) { Text("Задать") }
-                        OutlinedButton(onClick = onTestBoardNotify) { Text("Тест") }
-                    }
-                }
-            }
-
-            // 3. Database, Backup & Import
-            item {
-                SettingsCard("База данных, экспорт и импорт") {
-                    if (!hasStorageAccess) {
-                        Button(onClick = onRequestStorageAccess) {
-                            Text("Выдать доступ ко всем файлам (для бэкапов и импорта с SD)")
-                        }
-                    }
-
-                    Text(
-                        "Записей: ${ui.stats.clients} клиентов, ${ui.stats.objects} объектов, ${ui.stats.reports} отчётов, ${ui.stats.attachments} вложений",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    if (config.lastBackupAt.isNotBlank()) {
-                        Text("Последний бэкап: ${config.lastBackupAt}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-
-                    OutlinedTextField(
-                        value = backupDirInput,
-                        onValueChange = { backupDirInput = it },
-                        label = { Text("Папка бэкапов") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { onBackupDirChange(backupDirInput) }) { Text("Сохранить путь") }
-                        OutlinedButton(onClick = onPickBackupFolder) { Text("Выбрать папку") }
-                    }
-
-                    Button(onClick = onExportBackupNow, enabled = !ui.busy, modifier = Modifier.fillMaxWidth()) {
-                        Text("Сделать полный бэкап (JSON + SQLite + files)")
-                    }
-
-                    Text("Импорт (crm-all.json или crm.sqlite):", style = MaterialTheme.typography.labelMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { onPickImportFile(true) }, enabled = !ui.busy) {
-                            Text("Импорт (заменить)")
-                        }
-                        OutlinedButton(onClick = { onPickImportFile(false) }, enabled = !ui.busy) {
-                            Text("Импорт (слить)")
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = importPathInput,
-                        onValueChange = { importPathInput = it },
-                        label = { Text("Или путь к папке/файлу экспорта (с files/)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (importPathInput.isNotBlank()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { onImportFromPath(importPathInput, true) }) { Text("Загрузить с заменой") }
-                            OutlinedButton(onClick = { onImportFromPath(importPathInput, false) }) { Text("Слить по пути") }
-                        }
-                    }
-                }
-            }
-
-            // 4. Theme & Updates
-            item {
-                SettingsCard("Оформление и обновления") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("launcher" to "Launcher", "system" to "Система", "light" to "Светлая", "dark" to "Тёмная").forEach { (id, lbl) ->
-                            FilterChip(
-                                selected = config.themeMode == id,
-                                onClick = { onThemeModeChange(id) },
-                                label = { Text(lbl) },
+                                SettingsCategoryRow(
+                                    icon = cat.icon,
+                                    title = cat.title,
+                                    subtitle = cat.subtitle,
+                                    showAttentionDot = attention,
+                                    onClick = { selectedCategory = cat },
+                                )
+                            }
+                            SettingsFooter(
+                                appName = "Minis CRM",
+                                versionLabel = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                                repoUrl = "https://github.com/agaruppa/minis-crm",
                             )
                         }
-                    }
 
-                    Text("Масштаб шрифта: ${(config.fontScale * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
-                    Slider(
-                        value = config.fontScale,
-                        onValueChange = onFontScaleChange,
-                        valueRange = 0.85f..1.35f,
-                    )
+                        CrmSettingsCategory.APPEARANCE -> {
+                            SectionHeader("Внешний вид")
+                            SettingsAction(
+                                title = "Тема оформления",
+                                subtitle = crmThemeLabel(config.themeMode),
+                                onClick = { showThemeSheet = true },
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Типографика")
+                            SettingsSliderRow(
+                                title = "Масштаб шрифта",
+                                valueLabel = "${(config.fontScale * 100).toInt()}%",
+                                value = config.fontScale,
+                                onValueChange = onFontScaleChange,
+                                valueRange = 0.85f..1.35f,
+                            )
+                        }
 
-                    OutlinedTextField(
-                        value = updatesDirInput,
-                        onValueChange = { updatesDirInput = it },
-                        label = { Text("Папка обновлений APK") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { onUpdatesDirChange(updatesDirInput) }) { Text("Сохранить") }
-                        OutlinedButton(onClick = onCheckUpdate) { Text("Проверить обновления") }
-                    }
-                    ui.pendingUpdate?.let { cand ->
-                        Button(onClick = { onInstallUpdate(cand) }) {
-                            Text("Установить обновление ${cand.versionName}")
+                        CrmSettingsCategory.BOARD -> {
+                            SectionHeader("Доска диспетчера (Google Sheets)")
+                            SettingsAction(
+                                title = "Ссылка на таблицу",
+                                subtitle = config.boardUrl.ifBlank { "Не задана" },
+                                onClick = { showBoardUrlSheet = true },
+                            )
+                            SettingsAction(
+                                title = "Номер трака",
+                                subtitle = config.boardTruck.ifBlank { "Не задан" },
+                                onClick = { showBoardTruckSheet = true },
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Утреннее уведомление")
+                            SettingsToggle(
+                                title = "Проверять доску утром",
+                                subtitle = "Присылать объекты для трака ${config.boardTruck}",
+                                checked = config.boardNotifyEnabled,
+                                onCheckedChange = { enabled ->
+                                    onBoardNotifyChange(enabled, config.boardNotifyHour, config.boardNotifyMinute)
+                                },
+                            )
+                            SettingsAction(
+                                title = "Время проверки",
+                                subtitle = "%02d:%02d".format(config.boardNotifyHour, config.boardNotifyMinute),
+                                onClick = { showNotifyTimeSheet = true },
+                            )
+                            SettingsAction(
+                                title = "Отправить тестовое уведомление",
+                                subtitle = "Проверить доску и показать уведомление сейчас",
+                                onClick = onTestBoardNotify,
+                            )
+                        }
+
+                        CrmSettingsCategory.MCP -> {
+                            SectionHeader("Сервер")
+                            SettingsToggle(
+                                title = "Включить MCP-сервер",
+                                subtitle = if (mcpRunningPort != null) {
+                                    "Работает на ${mcpRunningBindHost ?: config.bindHost}:$mcpRunningPort"
+                                } else {
+                                    "Выключен"
+                                },
+                                subtitleColor = if (mcpRunningPort != null) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                checked = config.mcpEnabled,
+                                onCheckedChange = onMcpEnabledChange,
+                            )
+                            if (mcpLastError != null) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                ) {
+                                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = mcpLastError,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                        )
+                                        if (mcpSuggestedPort != null) {
+                                            OutlinedButton(onClick = { onMcpPortChange(mcpSuggestedPort) }) {
+                                                Text("Переключиться на свободный порт $mcpSuggestedPort")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            SettingsAction(
+                                title = "Доступ к серверу",
+                                subtitle = bindModeLabel(config.mcpBindMode),
+                                onClick = { showBindModeSheet = true },
+                            )
+                            SettingsAction(
+                                title = "Порт",
+                                subtitle = config.mcpPort.toString(),
+                                onClick = { showMcpPortSheet = true },
+                            )
+                            SettingsToggle(
+                                title = "Полный доступ (чтение + запись)",
+                                subtitle = "ИИ может создавать и обновлять клиентов, объекты, отчёты и бэкапы",
+                                checked = config.mcpAllowWrite,
+                                onCheckedChange = onMcpAllowWriteChange,
+                            )
+
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Подключение и токен")
+                            val masked = if (config.mcpToken.length < 10) {
+                                config.mcpToken.ifBlank { "(создастся при запуске)" }
+                            } else {
+                                "${config.mcpToken.take(6)}••••${config.mcpToken.takeLast(4)}"
+                            }
+                            SettingsAction(
+                                title = "Bearer-токен и адреса",
+                                subtitle = masked,
+                                onClick = { showMcpTokenSheet = true },
+                            )
+                            val primaryUrl = reachableUrls.firstOrNull { it.contains("100.") }
+                                ?: reachableUrls.firstOrNull().orEmpty()
+                            SettingsAction(
+                                title = "Скопировать JSON-конфиг",
+                                subtitle = primaryUrl.ifBlank { "Скопировать конфигурацию для MCP-клиента" },
+                                onClick = {
+                                    val snippet = """
+                                        {
+                                          "mcpServers": {
+                                            "minis-crm": {
+                                              "serverUrl": "$primaryUrl",
+                                              "headers": {
+                                                "Authorization": "Bearer ${config.mcpToken}"
+                                              }
+                                            }
+                                          }
+                                        }
+                                    """.trimIndent()
+                                    onCopyText("MCP JSON-конфиг", snippet)
+                                },
+                            )
+                            SettingsAction(
+                                title = "Сгенерировать новый токен",
+                                subtitle = "Заменить текущий Bearer-токен",
+                                onClick = onRegenerateMcpToken,
+                            )
+                        }
+
+                        CrmSettingsCategory.BACKUP -> {
+                            if (!hasStorageAccess) {
+                                SettingsAction(
+                                    title = "Выдать доступ ко всем файлам",
+                                    subtitle = "Требуется для бэкапов и импорта с SD-карты",
+                                    titleColor = MaterialTheme.colorScheme.error,
+                                    onClick = onRequestStorageAccess,
+                                )
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                )
+                            }
+                            SectionHeader("Состояние базы")
+                            Text(
+                                text = "${ui.stats.clients} клиентов · ${ui.stats.objects} объектов · ${ui.stats.reports} отчётов · ${ui.stats.attachments} вложений",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                            )
+                            if (config.lastBackupAt.isNotBlank()) {
+                                Text(
+                                    text = "Последний бэкап: ${config.lastBackupAt}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                            }
+
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Резервное копирование")
+                            SettingsAction(
+                                title = "Папка бэкапов",
+                                subtitle = config.backupDir.ifBlank { "Не задана" },
+                                onClick = { showBackupDirSheet = true },
+                            )
+                            SettingsAction(
+                                title = "Сделать полный бэкап сейчас",
+                                subtitle = "Сохранить JSON + SQLite + вложения files/",
+                                enabled = !ui.busy,
+                                onClick = onExportBackupNow,
+                            )
+
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Импорт данных")
+                            SettingsAction(
+                                title = "Импорт из файла",
+                                subtitle = "Выбрать crm-all.json или crm.sqlite",
+                                enabled = !ui.busy,
+                                onClick = { showImportFileSheet = true },
+                            )
+                            SettingsAction(
+                                title = "Импорт по пути",
+                                subtitle = "Загрузить папку или файл экспорта вместе с files/",
+                                enabled = !ui.busy,
+                                onClick = { showImportPathSheet = true },
+                            )
+                        }
+
+                        CrmSettingsCategory.UPDATES -> {
+                            SectionHeader("Самообновление из папки")
+                            SettingsAction(
+                                title = "Папка обновлений APK",
+                                subtitle = config.updatesDir.ifBlank { "Не задана" },
+                                onClick = { showUpdatesDirSheet = true },
+                            )
+                            SettingsAction(
+                                title = "Проверить обновления",
+                                subtitle = "Текущая версия: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                                onClick = onCheckUpdate,
+                            )
+                            ui.pendingUpdate?.let { cand ->
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                )
+                                SettingsAction(
+                                    title = "Установить обновление ${cand.versionName}",
+                                    subtitle = "Нажмите для запуска установки APK",
+                                    titleColor = MaterialTheme.colorScheme.primary,
+                                    onClick = { onInstallUpdate(cand) },
+                                )
+                            }
                         }
                     }
-                    Text(
-                        "Minis CRM v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · GPL-3.0-only",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
         }
     }
-}
 
-@Composable
-private fun SettingsCard(title: String, content: @Composable () -> Unit) {
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            content()
+    // --- Bottom Sheets ---
+
+    if (showThemeSheet) {
+        MinisBottomSheet(
+            title = "Тема оформления",
+            onDismiss = { showThemeSheet = false },
+        ) {
+            CRM_THEME_MODES.forEach { (id, label) ->
+                PickerOptionRow(
+                    title = label,
+                    selected = config.themeMode == id,
+                    onClick = {
+                        onThemeModeChange(id)
+                        showThemeSheet = false
+                    },
+                )
+            }
+        }
+    }
+
+    if (showBindModeSheet) {
+        MinisBottomSheet(
+            title = "Доступ к MCP-серверу",
+            onDismiss = { showBindModeSheet = false },
+        ) {
+            PickerOptionRow(
+                title = "Локально + Tailscale/LAN",
+                subtitle = "Доступ с этого устройства и из локальной / VPN-сети",
+                selected = config.mcpBindMode == CrmConfig.BIND_ALL,
+                onClick = {
+                    onMcpBindModeChange(CrmConfig.BIND_ALL)
+                    showBindModeSheet = false
+                },
+            )
+            PickerOptionRow(
+                title = "Только 127.0.0.1",
+                subtitle = "Только локальные клиенты на этом телефоне",
+                selected = config.mcpBindMode == CrmConfig.BIND_LOCALHOST,
+                onClick = {
+                    onMcpBindModeChange(CrmConfig.BIND_LOCALHOST)
+                    showBindModeSheet = false
+                },
+            )
+        }
+    }
+
+    if (showMcpPortSheet) {
+        var portInput by remember(config.mcpPort) { mutableStateOf(config.mcpPort.toString()) }
+        MinisBottomSheet(
+            title = "Порт MCP-сервера",
+            subtitle = "Диапазон 1024–65535",
+            onDismiss = { showMcpPortSheet = false },
+        ) {
+            OutlinedTextField(
+                value = portInput,
+                onValueChange = { portInput = it.filter(Char::isDigit).take(5) },
+                label = { Text("Порт") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onPickFreeMcpPort()
+                        showMcpPortSheet = false
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Свободный порт") }
+                Button(
+                    onClick = {
+                        portInput.toIntOrNull()?.takeIf { it in 1024..65535 }?.let(onMcpPortChange)
+                        showMcpPortSheet = false
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Применить") }
+            }
+        }
+    }
+
+    if (showMcpTokenSheet) {
+        var reveal by remember { mutableStateOf(false) }
+        val shownToken = if (reveal || config.mcpToken.length < 10) {
+            config.mcpToken.ifBlank { "(создастся при запуске)" }
+        } else {
+            "${config.mcpToken.take(6)}••••${config.mcpToken.takeLast(4)}"
+        }
+        MinisBottomSheet(
+            title = "Bearer-токен и адреса",
+            onDismiss = { showMcpTokenSheet = false },
+        ) {
+            SectionHeader("Bearer-токен")
+            Text(
+                text = shownToken,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { reveal = !reveal },
+                    modifier = Modifier.weight(1f),
+                ) { Text(if (reveal) "Скрыть" else "Показать") }
+                Button(
+                    onClick = {
+                        onCopyText("MCP-токен", config.mcpToken)
+                        showMcpTokenSheet = false
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Копировать") }
+            }
+            Spacer(Modifier.height(14.dp))
+            SectionHeader("Адреса подключения")
+            reachableUrls.forEach { url ->
+                Text(
+                    text = url,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+
+    if (showBoardUrlSheet) {
+        var urlInput by remember(config.boardUrl) { mutableStateOf(config.boardUrl) }
+        MinisBottomSheet(
+            title = "Ссылка на Google Sheets",
+            onDismiss = { showBoardUrlSheet = false },
+        ) {
+            OutlinedTextField(
+                value = urlInput,
+                onValueChange = { urlInput = it },
+                label = { Text("URL таблицы") },
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    onBoardUrlChange(urlInput)
+                    showBoardUrlSheet = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Сохранить") }
+        }
+    }
+
+    if (showBoardTruckSheet) {
+        var truckInput by remember(config.boardTruck) { mutableStateOf(config.boardTruck) }
+        MinisBottomSheet(
+            title = "Номер трака",
+            onDismiss = { showBoardTruckSheet = false },
+        ) {
+            OutlinedTextField(
+                value = truckInput,
+                onValueChange = { truckInput = it },
+                label = { Text("Номер трака") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    onBoardTruckChange(truckInput)
+                    showBoardTruckSheet = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Сохранить") }
+        }
+    }
+
+    if (showNotifyTimeSheet) {
+        var timeInput by remember(config.boardNotifyHour, config.boardNotifyMinute) {
+            mutableStateOf("%02d:%02d".format(config.boardNotifyHour, config.boardNotifyMinute))
+        }
+        MinisBottomSheet(
+            title = "Время проверки доски",
+            subtitle = "Формат HH:MM (24-часовой)",
+            onDismiss = { showNotifyTimeSheet = false },
+        ) {
+            OutlinedTextField(
+                value = timeInput,
+                onValueChange = { timeInput = it },
+                label = { Text("Время (HH:MM)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    val (h, m) = parseTimeOrDefault(timeInput, config.boardNotifyHour, config.boardNotifyMinute)
+                    onBoardNotifyChange(config.boardNotifyEnabled, h, m)
+                    showNotifyTimeSheet = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Сохранить") }
+        }
+    }
+
+    if (showBackupDirSheet) {
+        var dirInput by remember(config.backupDir) { mutableStateOf(config.backupDir) }
+        MinisBottomSheet(
+            title = "Папка бэкапов",
+            onDismiss = { showBackupDirSheet = false },
+        ) {
+            OutlinedTextField(
+                value = dirInput,
+                onValueChange = { dirInput = it },
+                label = { Text("Путь к папке") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        showBackupDirSheet = false
+                        onPickBackupFolder()
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Выбрать папку") }
+                Button(
+                    onClick = {
+                        onBackupDirChange(dirInput)
+                        showBackupDirSheet = false
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Сохранить") }
+            }
+        }
+    }
+
+    if (showImportFileSheet) {
+        MinisBottomSheet(
+            title = "Импорт из файла",
+            subtitle = "Выберите режим для crm-all.json или crm.sqlite",
+            onDismiss = { showImportFileSheet = false },
+        ) {
+            PickerOptionRow(
+                title = "Заменить все данные",
+                subtitle = "Очистить текущую базу и загрузить из файла",
+                selected = false,
+                onClick = {
+                    showImportFileSheet = false
+                    onPickImportFile(true)
+                },
+            )
+            PickerOptionRow(
+                title = "Слить с текущими",
+                subtitle = "Добавить и обновить записи без удаления существующих",
+                selected = false,
+                onClick = {
+                    showImportFileSheet = false
+                    onPickImportFile(false)
+                },
+            )
+        }
+    }
+
+    if (showImportPathSheet) {
+        var pathInput by remember { mutableStateOf("") }
+        MinisBottomSheet(
+            title = "Импорт по пути",
+            subtitle = "Путь к папке экспорта или файлу (подхватит соседнюю files/)",
+            onDismiss = { showImportPathSheet = false },
+        ) {
+            OutlinedTextField(
+                value = pathInput,
+                onValueChange = { pathInput = it },
+                label = { Text("Путь к папке/файлу") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        if (pathInput.isNotBlank()) {
+                            onImportFromPath(pathInput, false)
+                            showImportPathSheet = false
+                        }
+                    },
+                    enabled = pathInput.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                ) { Text("Слить") }
+                Button(
+                    onClick = {
+                        if (pathInput.isNotBlank()) {
+                            onImportFromPath(pathInput, true)
+                            showImportPathSheet = false
+                        }
+                    },
+                    enabled = pathInput.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                ) { Text("Заменить") }
+            }
+        }
+    }
+
+    if (showUpdatesDirSheet) {
+        var dirInput by remember(config.updatesDir) { mutableStateOf(config.updatesDir) }
+        MinisBottomSheet(
+            title = "Папка обновлений APK",
+            onDismiss = { showUpdatesDirSheet = false },
+        ) {
+            OutlinedTextField(
+                value = dirInput,
+                onValueChange = { dirInput = it },
+                label = { Text("Путь к папке") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = {
+                    onUpdatesDirChange(dirInput)
+                    showUpdatesDirSheet = false
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Сохранить") }
         }
     }
 }
