@@ -47,7 +47,23 @@ enum class MainTab(val label: String) {
     BOARD("Доска"),
     CLIENTS("Клиенты"),
     REPORTS("Отчёты"),
-    MORE("Ещё"),
+    MORE("Ещё");
+
+    companion object {
+        fun fromKey(key: String): MainTab? = entries.firstOrNull { it.name == key }
+
+        fun resolveOrder(orderKeys: List<String>, pinnedKeys: List<String>): List<MainTab> {
+            val allKeys = entries.map { it.name }
+            return CrmConfig.resolveEffectiveTabOrder(orderKeys, pinnedKeys, allKeys)
+                .mapNotNull(::fromKey)
+        }
+
+        fun resolvePinned(pinnedKeys: List<String>): List<MainTab> {
+            val allKeys = entries.map { it.name }
+            return CrmConfig.normalizeTabList(pinnedKeys, allKeys)
+                .mapNotNull(::fromKey)
+        }
+    }
 }
 
 data class CrmUiState(
@@ -101,8 +117,21 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     val ui: StateFlow<CrmUiState> = _ui.asStateFlow()
 
     private var searchJob: Job? = null
+    private var tabManuallySelected = false
 
     init {
+        viewModelScope.launch {
+            val initialCfg = settings.config.first()
+            if (!tabManuallySelected) {
+                val firstTab = MainTab.resolveOrder(initialCfg.tabOrder, initialCfg.pinnedTabs).firstOrNull()
+                if (firstTab != null) {
+                    _ui.update { it.copy(selectedTab = firstTab) }
+                    if (firstTab == MainTab.BOARD && _ui.value.board == null) {
+                        refreshBoard()
+                    }
+                }
+            }
+        }
         viewModelScope.launch {
             repo.dataVersion.collect {
                 reloadLists()
@@ -117,9 +146,60 @@ class CrmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: MainTab) {
+        tabManuallySelected = true
         _ui.update { it.copy(selectedTab = tab) }
         if (tab == MainTab.BOARD && _ui.value.board == null) {
             refreshBoard()
+        }
+    }
+
+    fun toggleTabPin(tab: MainTab) {
+        viewModelScope.launch {
+            val cfg = settings.config.first()
+            val pinned = MainTab.resolvePinned(cfg.pinnedTabs).toMutableList()
+            val effective = MainTab.resolveOrder(cfg.tabOrder, cfg.pinnedTabs)
+            val unpinned = effective.filterNot { it in pinned }.toMutableList()
+
+            if (tab in pinned) {
+                pinned.remove(tab)
+                unpinned.add(0, tab)
+            } else {
+                unpinned.remove(tab)
+                pinned.add(tab)
+            }
+            settings.setTabLayout(
+                order = (pinned + unpinned).map { it.name },
+                pinned = pinned.map { it.name },
+            )
+        }
+    }
+
+    fun moveTab(tab: MainTab, delta: Int) {
+        if (delta == 0) return
+        viewModelScope.launch {
+            val cfg = settings.config.first()
+            val pinned = MainTab.resolvePinned(cfg.pinnedTabs).toMutableList()
+            val effective = MainTab.resolveOrder(cfg.tabOrder, cfg.pinnedTabs)
+            val unpinned = effective.filterNot { it in pinned }.toMutableList()
+
+            val targetList = if (tab in pinned) pinned else unpinned
+            val index = targetList.indexOf(tab)
+            if (index < 0) return@launch
+            val newIndex = (index + delta).coerceIn(0, targetList.lastIndex)
+            if (newIndex == index) return@launch
+            targetList.removeAt(index)
+            targetList.add(newIndex, tab)
+
+            settings.setTabLayout(
+                order = (pinned + unpinned).map { it.name },
+                pinned = pinned.map { it.name },
+            )
+        }
+    }
+
+    fun resetTabLayout() {
+        viewModelScope.launch {
+            settings.resetTabLayout()
         }
     }
 

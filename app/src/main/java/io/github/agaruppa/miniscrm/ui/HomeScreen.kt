@@ -24,9 +24,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -81,6 +83,9 @@ fun HomeScreen(
     onQueryChange: (String) -> Unit,
     onSubmitSearch: (String) -> Unit,
     onSelectTab: (MainTab) -> Unit,
+    onToggleTabPin: (MainTab) -> Unit,
+    onMoveTab: (MainTab, Int) -> Unit,
+    onResetTabLayout: () -> Unit,
     onOpenObject: (Long) -> Unit,
     onOpenClient: (Long) -> Unit,
     onOpenReport: (Long) -> Unit,
@@ -97,6 +102,24 @@ fun HomeScreen(
     val focusRequester = remember { FocusRequester() }
     val snackbarHost = remember { SnackbarHostState() }
     var showAddMenu by remember { mutableStateOf(false) }
+    var showTabOrderSheet by remember { mutableStateOf(false) }
+    val orderedTabs = remember(config.tabOrder, config.pinnedTabs) {
+        MainTab.resolveOrder(config.tabOrder, config.pinnedTabs)
+    }
+    val pinnedTabSet = remember(config.pinnedTabs) {
+        MainTab.resolvePinned(config.pinnedTabs).toSet()
+    }
+
+    if (showTabOrderSheet) {
+        TabOrderSheet(
+            tabOrder = config.tabOrder,
+            pinnedTabs = config.pinnedTabs,
+            onTogglePin = onToggleTabPin,
+            onMove = onMoveTab,
+            onReset = onResetTabLayout,
+            onDismiss = { showTabOrderSheet = false },
+        )
+    }
 
     LaunchedEffect(focusTrigger) {
         if (focusTrigger > 0) {
@@ -238,15 +261,44 @@ fun HomeScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    MainTab.entries.forEach { tab ->
-                        FilterChip(
-                            selected = ui.selectedTab == tab,
-                            onClick = { onSelectTab(tab) },
-                            label = { Text(tab.label) },
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        orderedTabs.forEach { tab ->
+                            val isPinned = tab in pinnedTabSet
+                            FilterChip(
+                                selected = ui.selectedTab == tab,
+                                onClick = { onSelectTab(tab) },
+                                leadingIcon = if (isPinned) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Filled.PushPin,
+                                            contentDescription = "Закреплено",
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                label = { Text(tab.label) },
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { showTabOrderSheet = true },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = "Порядок и закрепление вкладок",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }

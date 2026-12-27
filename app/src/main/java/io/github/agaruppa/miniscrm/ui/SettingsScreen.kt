@@ -162,6 +162,9 @@ fun SettingsScreen(
     onImportFromPath: (String, Boolean) -> Unit,
     onThemeModeChange: (String) -> Unit,
     onFontScaleChange: (Float) -> Unit,
+    onToggleTabPin: (MainTab) -> Unit,
+    onMoveTab: (MainTab, Int) -> Unit,
+    onResetTabLayout: () -> Unit,
     onUpdatesDirChange: (String) -> Unit,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (FolderUpdateCandidate) -> Unit,
@@ -174,6 +177,7 @@ fun SettingsScreen(
 
     // Bottom sheets
     var showThemeSheet by remember { mutableStateOf(false) }
+    var showTabOrderSheet by remember { mutableStateOf(false) }
     var showBindModeSheet by remember { mutableStateOf(false) }
     var showMcpPortSheet by remember { mutableStateOf(false) }
     var showMcpTokenSheet by remember { mutableStateOf(false) }
@@ -276,6 +280,13 @@ fun SettingsScreen(
                                 title = "Тема оформления",
                                 subtitle = crmThemeLabel(config.themeMode),
                                 onClick = { showThemeSheet = true },
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            SectionHeader("Главный экран")
+                            SettingsAction(
+                                title = "Вкладки и порядок",
+                                subtitle = formatTabOrderSummary(config.tabOrder, config.pinnedTabs),
+                                onClick = { showTabOrderSheet = true },
                             )
                             Spacer(Modifier.height(12.dp))
                             SectionHeader("Типографика")
@@ -635,6 +646,17 @@ fun SettingsScreen(
                 )
             }
         }
+    }
+
+    if (showTabOrderSheet) {
+        TabOrderSheet(
+            tabOrder = config.tabOrder,
+            pinnedTabs = config.pinnedTabs,
+            onTogglePin = onToggleTabPin,
+            onMove = onMoveTab,
+            onReset = onResetTabLayout,
+            onDismiss = { showTabOrderSheet = false },
+        )
     }
 
     if (showBindModeSheet) {

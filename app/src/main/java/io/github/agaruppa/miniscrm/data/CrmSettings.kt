@@ -24,6 +24,8 @@ data class CrmConfig(
     val themeMode: String = "launcher",
     val cachedLauncherPalette: String = "",
     val fontScale: Float = 1.0f,
+    val tabOrder: List<String> = DEFAULT_TAB_ORDER,
+    val pinnedTabs: List<String> = emptyList(),
     val mcpEnabled: Boolean = false,
     val mcpPort: Int = DEFAULT_MCP_PORT,
     val mcpBindMode: String = BIND_ALL, // "all" (0.0.0.0: localhost + Tailscale/LAN) | "localhost" (127.0.0.1)
@@ -65,6 +67,26 @@ data class CrmConfig(
         const val BIND_LOCALHOST = "localhost"
         const val SYNC_MODE_FOLDER = "folder"
         const val SYNC_MODE_APPS_SCRIPT = "apps_script"
+        val DEFAULT_TAB_ORDER: List<String> = listOf("OBJECTS", "BOARD", "CLIENTS", "REPORTS", "MORE")
+
+        fun normalizeTabList(raw: List<String>, validKeys: List<String> = DEFAULT_TAB_ORDER): List<String> {
+            val validSet = validKeys.toSet()
+            return raw.map { it.trim() }.filter { it in validSet }.distinct()
+        }
+
+        fun resolveEffectiveTabOrder(
+            order: List<String>,
+            pinned: List<String>,
+            validKeys: List<String> = DEFAULT_TAB_ORDER,
+        ): List<String> {
+            val cleanPinned = normalizeTabList(pinned, validKeys)
+            val pinnedSet = cleanPinned.toSet()
+            val cleanOrder = normalizeTabList(order, validKeys)
+            val orderedUnpinned = cleanOrder.filterNot { it in pinnedSet }
+            val seen = pinnedSet + orderedUnpinned.toSet()
+            val remaining = validKeys.filterNot { it in seen }
+            return cleanPinned + orderedUnpinned + remaining
+        }
     }
 }
 
@@ -76,6 +98,8 @@ class CrmSettingsStore(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val LAUNCHER_PALETTE = stringPreferencesKey("launcher_palette")
         val FONT_SCALE = floatPreferencesKey("font_scale")
+        val TAB_ORDER = stringPreferencesKey("tab_order")
+        val PINNED_TABS = stringPreferencesKey("pinned_tabs")
         val MCP_ENABLED = booleanPreferencesKey("mcp_enabled")
         val MCP_PORT = intPreferencesKey("mcp_port")
         val MCP_BIND_MODE = stringPreferencesKey("mcp_bind_mode")
@@ -122,6 +146,14 @@ class CrmSettingsStore(private val context: Context) {
         themeMode = p[Keys.THEME_MODE] ?: "launcher",
         cachedLauncherPalette = p[Keys.LAUNCHER_PALETTE] ?: "",
         fontScale = (p[Keys.FONT_SCALE] ?: 1.0f).coerceIn(0.8f, 1.5f),
+        tabOrder = p[Keys.TAB_ORDER]
+            ?.split(",")
+            ?.let { CrmConfig.resolveEffectiveTabOrder(it, emptyList()) }
+            ?: CrmConfig.DEFAULT_TAB_ORDER,
+        pinnedTabs = p[Keys.PINNED_TABS]
+            ?.split(",")
+            ?.let { CrmConfig.normalizeTabList(it) }
+            ?: emptyList(),
         mcpEnabled = p[Keys.MCP_ENABLED] ?: false,
         mcpPort = (p[Keys.MCP_PORT] ?: CrmConfig.DEFAULT_MCP_PORT).coerceIn(1024, 65535),
         mcpBindMode = p[Keys.MCP_BIND_MODE]?.takeIf {
@@ -177,6 +209,22 @@ class CrmSettingsStore(private val context: Context) {
 
     suspend fun setFontScale(scale: Float) {
         context.crmDataStore.edit { it[Keys.FONT_SCALE] = scale.coerceIn(0.8f, 1.5f) }
+    }
+
+    suspend fun setTabLayout(order: List<String>, pinned: List<String>) {
+        val cleanPinned = CrmConfig.normalizeTabList(pinned)
+        val cleanOrder = CrmConfig.resolveEffectiveTabOrder(order, cleanPinned)
+        context.crmDataStore.edit {
+            it[Keys.TAB_ORDER] = cleanOrder.joinToString(",")
+            it[Keys.PINNED_TABS] = cleanPinned.joinToString(",")
+        }
+    }
+
+    suspend fun resetTabLayout() {
+        context.crmDataStore.edit {
+            it.remove(Keys.TAB_ORDER)
+            it.remove(Keys.PINNED_TABS)
+        }
     }
 
     suspend fun setMcpEnabled(enabled: Boolean) {
